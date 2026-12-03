@@ -2182,8 +2182,8 @@ def sft_loss_fn(
     hidden_flat = hidden_shift.reshape(b * t, h)
     labels_flat = labels_shift.reshape(b * t)
 
-    # Use lm_head.weight (tied to embed_tokens.weight)
-    embed_weight = params["lm_head.weight"]  # [V, H]  float32
+    # Use tied lm_head.weight (falls back to embed_tokens.weight so we don't duplicate it in opt_state)
+    embed_weight = params.get("lm_head.weight", params["model.embed_tokens.weight"])
 
     return chunked_cross_entropy(hidden_flat, embed_weight, labels_flat, chunk_size=ce_chunk_size)
 
@@ -3905,7 +3905,7 @@ def run_sft_benchmark(
             hidden = causal_lm_forward(params, jnp.array(full_ids), config, sin_c, cos_c)
             h_shift = hidden[0, len(p_ids)-1: len(p_ids)+len(t_ids)-1, :]
             lbl_t = jnp.array(t_ids, dtype=jnp.int32)
-            embed_weight = params["lm_head.weight"]
+            embed_weight = params.get("lm_head.weight", params["model.embed_tokens.weight"])
             logits = h_shift.astype(jnp.float32) @ embed_weight.astype(jnp.float32).T
             probe_loss = float(jnp.mean(
                 optax.softmax_cross_entropy_with_integer_labels(logits=logits, labels=lbl_t)
@@ -3923,7 +3923,7 @@ def run_sft_benchmark(
             gen_ids = np.array([generated], dtype=np.int32)
             try:
                 h = causal_lm_forward(params, jnp.array(gen_ids), config, gen_sin, gen_cos)
-                lgt = (h[0, -1, :].astype(jnp.float32) @ params["lm_head.weight"].astype(jnp.float32).T)
+                lgt = (h[0, -1, :].astype(jnp.float32) @ params.get("lm_head.weight", params["model.embed_tokens.weight"]).astype(jnp.float32).T)
 
                 # N-gram repeat blocking
                 if no_repeat_ngram > 0 and len(generated) >= no_repeat_ngram - 1:
@@ -4185,8 +4185,10 @@ def train_sft_tpu(args):
     # Background upload worker (never blocks JAX)
     uploader = BackgroundUploadWorker.get_instance()
 
-    # Pack layers for jax.lax.scan so XLA compiles 1 layer instead of unrolling N layers
+    # Pack layers for jax.lax.scan and drop tied lm_head alias before pmap/optax
+    # (prevents duplicate embed_tokens in opt_state and enables clean buffer donation)
     params = _stack_layers_for_scan(params, config["num_hidden_layers"])
+    params.pop("lm_head.weight", None)
 
     # --- pmap setup (replicate params first and free host/device0 copy before optimizer init) ---
     def _replicate_for_pmap(tree):
@@ -4227,7 +4229,7 @@ def train_sft_tpu(args):
                 new_params = dict(new_params)
                 new_params["lm_head.weight"] = new_params["model.embed_tokens.weight"]
             return new_params, new_opt_state, loss
-        return jax.pmap(step, axis_name="devices")
+        return jax.pmap(step, axis_name="devices", donate_argnums=(0, 1))
 
     p_train_step = make_train_step(optimizer, _loss_fn)
 

@@ -4243,7 +4243,11 @@ def train_sft_tpu(args):
                 "labels": jnp.array(reshape_for_pmap(batch_lbl)),
             }
 
+            if step == 0 and micro_step_count == 0:
+                print(f"[SFT TPU] First batch ready {batch['input_ids'].shape}. Compiling XLA graph...", flush=True)
             params_rep, opt_state_rep, loss_rep = p_train_step(params_rep, opt_state_rep, batch)
+            if step == 0 and micro_step_count == 0:
+                print("[SFT TPU] XLA compilation complete. Training active!", flush=True)
 
             step_loss = float(jax.device_get(loss_rep[0]))
 
@@ -4420,9 +4424,9 @@ def main():
     parser.add_argument("--max-steps", type=int,
                         default=int(os.environ.get("SFT_MAX_STEPS", "15000")))
     parser.add_argument("--batch-size", type=int,
-                        default=int(os.environ.get("SFT_BATCH_SIZE", "16")))
+                        default=int(os.environ.get("SFT_BATCH_SIZE", "8")))
     parser.add_argument("--grad-accum", type=int,
-                        default=int(os.environ.get("SFT_GRAD_ACCUM", "32")))
+                        default=int(os.environ.get("SFT_GRAD_ACCUM", "64")))
     parser.add_argument("--lr", type=float,
                         default=float(os.environ.get("SFT_LR", "2e-5")))
     parser.add_argument("--max-seq-len", type=int,

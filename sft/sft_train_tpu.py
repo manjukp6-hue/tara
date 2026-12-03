@@ -2309,14 +2309,17 @@ def _load_optax_state_bf16(path: str, opt_state_template):
         for i, leaf_t in enumerate(leaves_template):
             key = f"opt_leaf_{i:06d}"
             if key in flat:
-                arr = flat[key].astype(np.float32)
+                arr = flat[key]
                 if hasattr(leaf_t, "shape") and arr.shape != leaf_t.shape:
                     if arr.shape == (1,) and leaf_t.shape == ():
                         arr = arr.reshape(())
                     else:
                         print(f"[OptState] Shape mismatch leaf {i}: {arr.shape} vs {leaf_t.shape}. Cold-starting.", flush=True)
                         return None
-                restored_leaves.append(jnp.array(arr, dtype=jnp.float32))
+                if hasattr(leaf_t, "dtype") and np.issubdtype(np.dtype(leaf_t.dtype), np.integer):
+                    restored_leaves.append(np.asarray(arr, dtype=np.dtype(leaf_t.dtype)))
+                else:
+                    restored_leaves.append(np.asarray(arr))
             else:
                 # Missing leaf -> incompatible (GPU state) -> cold start
                 print(f"[OptState] Missing leaf {key}. Optimizer will cold-start.", flush=True)
@@ -4215,14 +4218,23 @@ def train_sft_tpu(args):
     rng = random.PRNGKey(0)
     params = init_causal_lm_params(config, rng)
 
+    # --- Optimizer (bfloat16 params + mu_dtype=bfloat16 to fit comfortably in 16GB TPU HBM) ---
+    base_optimizer = optax.chain(
+        optax.clip_by_global_norm(1.0),
+        optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5, mu_dtype=jnp.bfloat16),
+    )
+    if args.grad_accum > 1:
+        optimizer = optax.MultiSteps(base_optimizer, every_k_schedule=args.grad_accum)
+    else:
+        optimizer = base_optimizer
+
     restored_opt = None
     if resume_path and ep > 0:
-        # Build optimizer template first so we can try warm restore
-        _opt_tmp = optax.chain(
-            optax.clip_by_global_norm(1.0),
-            optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5, mu_dtype=jnp.bfloat16),
-        )
-        _opt_state_tmp = _opt_tmp.init(params)
+        # Build exact stacked/untied optimizer shape template with zero TPU HBM allocation
+        _stacked_tpl = _stack_layers_for_scan(dict(params), config["num_hidden_layers"])
+        _stacked_tpl.pop("lm_head.weight", None)
+        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_tpl)
+        del _stacked_tpl
         params, start_step, best_loss, restored_opt = load_sft_params(
             resume_path, params, opt_state_template=_opt_state_tmp
         )
@@ -4274,16 +4286,6 @@ def train_sft_tpu(args):
                 print("[Model] Base weights loaded from sharded safetensors (CPU staged).", flush=True)
             except Exception as e:
                 print(f"[Model] Could not load sharded base weights: {e}", flush=True)
-
-    # --- Optimizer (bfloat16 params + mu_dtype=bfloat16 to fit comfortably in 16GB TPU HBM) ---
-    base_optimizer = optax.chain(
-        optax.clip_by_global_norm(1.0),
-        optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5, mu_dtype=jnp.bfloat16),
-    )
-    if args.grad_accum > 1:
-        optimizer = optax.MultiSteps(base_optimizer, every_k_schedule=args.grad_accum)
-    else:
-        optimizer = base_optimizer
 
     # Background upload worker (never blocks JAX)
     uploader = BackgroundUploadWorker.get_instance()

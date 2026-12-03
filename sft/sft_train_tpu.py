@@ -1923,6 +1923,81 @@ def apply_rope(x: jnp.ndarray, sin_cache: jnp.ndarray, cos_cache: jnp.ndarray) -
     return jnp.concatenate([x1 * c - x2 * s, x1 * s + x2 * c], axis=-1)
 
 
+_LAYER_SUFFIXES = (
+    "input_layernorm.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "post_attention_layernorm.weight",
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+)
+
+
+def _stack_layers_for_scan(params: Dict[str, Any], num_layers: int) -> Dict[str, Any]:
+    """Packs model.layers.{l}.* into params['model.layers_stacked'] for jax.lax.scan (1-layer XLA compile)."""
+    if "model.layers_stacked" in params:
+        return params
+    stacked = {}
+    for suf in _LAYER_SUFFIXES:
+        arrs = [np.asarray(params.pop(f"model.layers.{l}.{suf}")) for l in range(num_layers)]
+        stacked[suf] = np.stack(arrs, axis=0)
+    params["model.layers_stacked"] = stacked
+    return params
+
+
+def tara_layer_forward_from_dict(
+    lw: Dict[str, jnp.ndarray],
+    x: jnp.ndarray,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    gqa_ratio: int,
+    sin_cache: jnp.ndarray,
+    cos_cache: jnp.ndarray,
+    causal_mask: jnp.ndarray,
+    rms_eps: float,
+) -> jnp.ndarray:
+    """One TaraForCausalLM transformer layer from a single-layer weight dict."""
+    def w(key):
+        return lw[key].astype(x.dtype)
+
+    h_norm = rms_norm(x, w("input_layernorm.weight"), rms_eps)
+    b, seq, _ = h_norm.shape
+
+    q = jnp.einsum("bsh,qh->bsq", h_norm, w("self_attn.q_proj.weight"))
+    k = jnp.einsum("bsh,kh->bsk", h_norm, w("self_attn.k_proj.weight"))
+    v = jnp.einsum("bsh,kh->bsk", h_norm, w("self_attn.v_proj.weight"))
+
+    q = q.reshape(b, seq, num_heads, head_dim).transpose(0, 2, 1, 3)
+    k = k.reshape(b, seq, num_kv_heads, head_dim).transpose(0, 2, 1, 3)
+    v = v.reshape(b, seq, num_kv_heads, head_dim).transpose(0, 2, 1, 3)
+
+    q = apply_rope(q, sin_cache, cos_cache)
+    k = apply_rope(k, sin_cache, cos_cache)
+
+    if gqa_ratio > 1:
+        k = jnp.repeat(k, gqa_ratio, axis=1)
+        v = jnp.repeat(v, gqa_ratio, axis=1)
+
+    scale = 1.0 / math.sqrt(head_dim)
+    scores = jnp.einsum("bhsd,bhtd->bhst", q, k) * scale
+    scores = jnp.where(causal_mask[None, None], scores, jnp.finfo(scores.dtype).min)
+    attn_w = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(x.dtype)
+    attn_out = jnp.einsum("bhst,bhtd->bhsd", attn_w, v)
+    attn_out = attn_out.transpose(0, 2, 1, 3).reshape(b, seq, num_heads * head_dim)
+    x = x + jnp.einsum("bsh,oh->bso", attn_out, w("self_attn.o_proj.weight"))
+
+    h_norm2 = rms_norm(x, w("post_attention_layernorm.weight"), rms_eps)
+    gate = jnp.einsum("bsh,ih->bsi", h_norm2, w("mlp.gate_proj.weight"))
+    up = jnp.einsum("bsh,ih->bsi", h_norm2, w("mlp.up_proj.weight"))
+    ffn = jax.nn.silu(gate) * up
+    x = x + jnp.einsum("bsi,hi->bsh", ffn, w("mlp.down_proj.weight"))
+    return x
+
+
 def tara_layer_forward(
     params: Dict,
     x: jnp.ndarray,
@@ -1935,58 +2010,13 @@ def tara_layer_forward(
     cos_cache: jnp.ndarray,
     rms_eps: float,
 ) -> jnp.ndarray:
-    """
-    One TaraForCausalLM transformer layer.
-    x: [batch, seq, hidden]  in bfloat16
-    Uses SiLU (not GELU) for SwiGLU FFN — matches GPU TaraMlp exactly.
-    Uses jax.checkpoint for activation checkpointing.
-    """
     p = f"model.layers.{layer_idx}"
-
-    # Cast weights to match x dtype for bf16 compute
-    def w(key):
-        return params[key].astype(x.dtype)
-
-    # Pre-LN Attention
-    h_norm = rms_norm(x, w(f"{p}.input_layernorm.weight"), rms_eps)
-    b, seq, _ = h_norm.shape
-
-    q = jnp.einsum("bsh,qh->bsq", h_norm, w(f"{p}.self_attn.q_proj.weight"))
-    k = jnp.einsum("bsh,kh->bsk", h_norm, w(f"{p}.self_attn.k_proj.weight"))
-    v = jnp.einsum("bsh,kh->bsk", h_norm, w(f"{p}.self_attn.v_proj.weight"))
-
-    q = q.reshape(b, seq, num_heads, head_dim).transpose(0, 2, 1, 3)
-    k = k.reshape(b, seq, num_kv_heads, head_dim).transpose(0, 2, 1, 3)
-    v = v.reshape(b, seq, num_kv_heads, head_dim).transpose(0, 2, 1, 3)
-
-    # Apply RoPE
-    q = apply_rope(q, sin_cache, cos_cache)
-    k = apply_rope(k, sin_cache, cos_cache)
-
-    # GQA expand
-    if gqa_ratio > 1:
-        k = jnp.repeat(k, gqa_ratio, axis=1)
-        v = jnp.repeat(v, gqa_ratio, axis=1)
-
-    scale = 1.0 / math.sqrt(head_dim)
-    scores = jnp.einsum("bhsd,bhtd->bhst", q, k) * scale
-
-    # Causal mask
-    mask = jnp.tril(jnp.ones((seq, seq), dtype=jnp.bool_))
-    scores = jnp.where(mask[None, None], scores, jnp.finfo(scores.dtype).min)
-    attn_w = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(x.dtype)
-    attn_out = jnp.einsum("bhst,bhtd->bhsd", attn_w, v)
-    attn_out = attn_out.transpose(0, 2, 1, 3).reshape(b, seq, num_heads * head_dim)
-    x = x + jnp.einsum("bsh,oh->bso", attn_out, w(f"{p}.self_attn.o_proj.weight"))
-
-    # Pre-LN SwiGLU FFN: silu(gate) * up -> down  (CRITICAL: silu not gelu)
-    h_norm2 = rms_norm(x, w(f"{p}.post_attention_layernorm.weight"), rms_eps)
-    gate = jnp.einsum("bsh,ih->bsi", h_norm2, w(f"{p}.mlp.gate_proj.weight"))
-    up = jnp.einsum("bsh,ih->bsi", h_norm2, w(f"{p}.mlp.up_proj.weight"))
-    ffn = jax.nn.silu(gate) * up  # SwiGLU with silu
-    x = x + jnp.einsum("bsi,hi->bsh", ffn, w(f"{p}.mlp.down_proj.weight"))
-
-    return x
+    lw = {suf: params[f"{p}.{suf}"] for suf in _LAYER_SUFFIXES}
+    seq = x.shape[1]
+    causal_mask = jnp.tril(jnp.ones((seq, seq), dtype=jnp.bool_))
+    return tara_layer_forward_from_dict(
+        lw, x, num_heads, num_kv_heads, head_dim, gqa_ratio, sin_cache, cos_cache, causal_mask, rms_eps
+    )
 
 
 def causal_lm_forward(
@@ -1998,7 +2028,8 @@ def causal_lm_forward(
 ) -> jnp.ndarray:
     """
     Full TaraForCausalLM forward. Returns hidden states [B, T, H] in bfloat16.
-    Does NOT materialize logits (chunked CE handles that separately).
+    Uses jax.lax.scan + jax.checkpoint over stacked layers so XLA compiles 1 layer
+    instead of unrolling N layers.
     """
     num_layers = config["num_hidden_layers"]
     num_heads = config["num_attention_heads"]
@@ -2007,21 +2038,30 @@ def causal_lm_forward(
     gqa_ratio = num_heads // num_kv_heads
     rms_eps = config.get("rms_norm_eps", 1e-5)
 
-    # Embedding
-    x = params["model.embed_tokens.weight"][input_ids]  # [B, T, H]
+    x = params["model.embed_tokens.weight"][input_ids]
     x = x.astype(jnp.bfloat16)
+    seq = input_ids.shape[1]
+    causal_mask = jnp.tril(jnp.ones((seq, seq), dtype=jnp.bool_))
 
-    # Transformer layers with activation checkpointing
-    for l in range(num_layers):
-        # jax.checkpoint rematerializes activations on backward — saves HBM
-        def _layer(x, l=l):
-            return tara_layer_forward(
-                params, x, l, num_heads, num_kv_heads, head_dim,
-                gqa_ratio, sin_cache, cos_cache, rms_eps,
+    if "model.layers_stacked" in params:
+        @jax.checkpoint
+        def _scan_layer(carry_x, lw):
+            out_x = tara_layer_forward_from_dict(
+                lw, carry_x, num_heads, num_kv_heads, head_dim,
+                gqa_ratio, sin_cache, cos_cache, causal_mask, rms_eps,
             )
-        x = jax.checkpoint(_layer)(x)
+            return out_x, None
 
-    # Final norm
+        x, _ = jax.lax.scan(_scan_layer, x, params["model.layers_stacked"])
+    else:
+        for l in range(num_layers):
+            def _layer(x, l=l):
+                return tara_layer_forward(
+                    params, x, l, num_heads, num_kv_heads, head_dim,
+                    gqa_ratio, sin_cache, cos_cache, rms_eps,
+                )
+            x = jax.checkpoint(_layer)(x)
+
     x = rms_norm(x, params["model.norm.weight"].astype(jnp.bfloat16), rms_eps)
     return x  # [B, T, H]
 
@@ -2138,7 +2178,13 @@ def flatten_params_to_numpy(params: Dict) -> Dict[str, np.ndarray]:
     for k, v in params.items():
         if k == "lm_head.weight":
             continue  # skip alias — stored via embed_tokens
-        out[k] = np.array(v, dtype=np.float32)
+        if k == "model.layers_stacked" and isinstance(v, dict):
+            for suf, stacked_arr in v.items():
+                np_stacked = np.array(stacked_arr, dtype=np.float32)
+                for l in range(np_stacked.shape[0]):
+                    out[f"model.layers.{l}.{suf}"] = np_stacked[l]
+        else:
+            out[k] = np.array(v, dtype=np.float32)
     return out
 
 
@@ -4119,6 +4165,9 @@ def train_sft_tpu(args):
 
     # Background upload worker (never blocks JAX)
     uploader = BackgroundUploadWorker.get_instance()
+
+    # Pack layers for jax.lax.scan so XLA compiles 1 layer instead of unrolling N layers
+    params = _stack_layers_for_scan(params, config["num_hidden_layers"])
 
     # --- pmap setup (replicate params first and free host/device0 copy before optimizer init) ---
     def _replicate_for_pmap(tree):

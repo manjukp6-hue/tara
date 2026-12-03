@@ -4119,10 +4119,19 @@ def train_sft_tpu(args):
     uploader = BackgroundUploadWorker.get_instance()
 
     # --- pmap setup (replicate params first and free host/device0 copy before optimizer init) ---
-    params_rep = jax.device_put_replicated(params, devices)
+    def _replicate_for_pmap(tree):
+        mesh = jax.sharding.Mesh(np.array(devices), ("devices",))
+        sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("devices"))
+        def _rep(x):
+            x_arr = jnp.asarray(x)
+            per_dev = [jax.device_put(x_arr[None, ...], d) for d in devices]
+            return jax.make_array_from_single_device_arrays((len(devices),) + x_arr.shape, sharding, per_dev)
+        return jax.tree_util.tree_map(_rep, tree)
+
+    params_rep = _replicate_for_pmap(params)
     del params
     if restored_opt is not None:
-        opt_state_rep = jax.device_put_replicated(restored_opt, devices)
+        opt_state_rep = _replicate_for_pmap(restored_opt)
         del restored_opt
         print("[Optimizer] Warm resumed from saved state (TPU->TPU).", flush=True)
     else:

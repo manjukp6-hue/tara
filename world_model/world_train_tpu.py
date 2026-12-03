@@ -1795,8 +1795,17 @@ def train_world_model_tpu(args):
 
     # --- pmap helpers ---
     # Replicate params and opt_state across devices
-    params_rep = jax.device_put_replicated(params, devices)
-    opt_state_rep = jax.device_put_replicated(opt_state, devices)
+    def _replicate_for_pmap(tree):
+        mesh = jax.sharding.Mesh(np.array(devices), ("devices",))
+        sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("devices"))
+        def _rep(x):
+            x_arr = jnp.asarray(x)
+            per_dev = [jax.device_put(x_arr[None, ...], d) for d in devices]
+            return jax.make_array_from_single_device_arrays((len(devices),) + x_arr.shape, sharding, per_dev)
+        return jax.tree_util.tree_map(_rep, tree)
+
+    params_rep = _replicate_for_pmap(params)
+    opt_state_rep = _replicate_for_pmap(opt_state)
 
     def _loss_fn(p, batch):
         return world_model_loss(

@@ -9,6 +9,14 @@
 
 set -euo pipefail
 
+export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export TF_CPP_MIN_LOG_LEVEL="${TF_CPP_MIN_LOG_LEVEL:-2}"
+if [ "${TPU_PROCESS_ADDRESSES:-}" = "local" ]; then
+    unset TPU_PROCESS_ADDRESSES
+fi
+unset CLOUD_TSK_ID 2>/dev/null || true
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------

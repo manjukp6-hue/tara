@@ -4180,7 +4180,7 @@ def train_sft_tpu(args):
         max_seq_len=args.max_seq_len,
         skip_samples=skip_samples,
         hf_token=args.hf_token,
-        shard_cache_dir=os.path.join(args.output_dir, "_shard_cache"),
+        shard_cache_dir=os.path.join(_resolve_tmp_staging_root(), "sft_shard_cache"),
         include_test_splits=getattr(args, "include_test_splits", False),
     )
 

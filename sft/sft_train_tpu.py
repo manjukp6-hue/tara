@@ -2049,34 +2049,33 @@ def chunked_cross_entropy(
     n_valid = jnp.sum(valid_mask).astype(jnp.float32)
 
     hidden_f32 = hidden.astype(jnp.float32)
-    ew_f32 = embed_weight.astype(jnp.float32)
 
-    # Direct gather for target token logits (no vocab loop needed)
+    # Direct gather for target token logits (cast only gathered rows to float32)
     safe_labels = jnp.clip(labels, 0, vocab_size - 1)
-    label_logits = jnp.sum(hidden_f32 * ew_f32[safe_labels], axis=-1)  # [B*T]
+    label_logits = jnp.sum(hidden_f32 * embed_weight[safe_labels].astype(jnp.float32), axis=-1)  # [B*T]
 
-    # Pad vocab dimension to an exact multiple of chunk_size for jax.lax.scan
+    # Pad vocab dimension to an exact multiple of chunk_size for jax.lax.scan (keep bfloat16!)
     n_chunks = (vocab_size + chunk_size - 1) // chunk_size
     padded_v = n_chunks * chunk_size
     pad_rows = padded_v - vocab_size
     if pad_rows > 0:
-        ew_padded = jnp.pad(ew_f32, ((0, pad_rows), (0, 0)))
+        ew_padded = jnp.pad(embed_weight, ((0, pad_rows), (0, 0)))
         valid_v = jnp.concatenate([
             jnp.ones(vocab_size, dtype=jnp.bool_),
             jnp.zeros(pad_rows, dtype=jnp.bool_),
         ])
     else:
-        ew_padded = ew_f32
+        ew_padded = embed_weight
         valid_v = jnp.ones(vocab_size, dtype=jnp.bool_)
 
-    ew_chunks = ew_padded.reshape(n_chunks, chunk_size, ew_f32.shape[1])
+    ew_chunks = ew_padded.reshape(n_chunks, chunk_size, embed_weight.shape[1])
     valid_chunks = valid_v.reshape(n_chunks, chunk_size)
 
     @jax.checkpoint
     def _online_lse_step(carry, chunk_inputs):
         running_max, running_sum = carry
         ew_c, v_c = chunk_inputs
-        logits = hidden_f32 @ ew_c.T  # [B*T, chunk_size]
+        logits = hidden_f32 @ ew_c.astype(jnp.float32).T  # [B*T, chunk_size]
         logits = jnp.where(v_c[None, :], logits, -1e30)
         c_max = jnp.max(logits, axis=-1)
         new_max = jnp.maximum(running_max, c_max)

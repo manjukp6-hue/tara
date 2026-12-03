@@ -45,14 +45,14 @@ MAX_SEQ_LEN="${SFT_MAX_SEQ_LEN:-1024}"
 CKPT_INTERVAL="${SFT_CKPT_INTERVAL:-100}"
 PROBE_INTERVAL="${SFT_PROBE_INTERVAL:-50}"
 BENCHMARK_INTERVAL="${SFT_BENCHMARK_INTERVAL:-50}"
-RESUME="${SFT_RESUME:-true}"
+RESUME="${SFT_RESUME:-false}"
 BENCHMARK_FILE="${SFT_BENCHMARK_FILE:-}"
 
 # Domain weights across all 14 canonical domains (Zero domains dropped)
 DOMAIN_WEIGHTS="${SFT_DOMAIN_WEIGHTS:-02_code_algorithmic_logic:0.15,01_math_scientific_reasoning:0.15,12_planning_reasoning_traces:0.12,04_linguistics_multilingual:0.12,03_natural_sciences_stem:0.08,05_philosophy_cognitive_ethics:0.06,06_social_historical_knowledge:0.06,07_engineering_systems_infra:0.06,08_commonsense_world_model:0.05,10_multimodal_vision:0.05,09_multimodal_audio:0.04,11_tool_use_execution_chains:0.04,13_debugging_self_correction:0.04,sft:0.04}"
 
 # HF credentials from env (never hardcoded)
-HF_REPO="${HF_REPO:-${HF_MODEL_REPO:-}}"
+HF_REPO="${HF_REPO:-${HF_MODEL_REPO:-manjukp6/tara}}"
 HF_TOKEN="${HF_TOKEN:-}"
 HF_DATASET_REPO="${HF_DATASET_REPO:-manjukp6/tara_sft_v1}"
 
@@ -102,6 +102,7 @@ if [ "$HAS_RESUME" -eq 0 ]; then
     echo "[CHECKPOINT PRIORITY] No existing SFT resume checkpoint found. Starting fresh training."
     echo "[CHECKPOINT PRIORITY] Checking pretraining folders for highest/best base checkpoint..."
     if [ ! -f "${MODEL_DIR}/config.json" ] || [ ! -f "${MODEL_DIR}/tokenizer.json" ]; then
+        WORK_PARENT="$(dirname "$OUTPUT_DIR")"
         RESOLVE_CMD="
 import sys
 sys.path.insert(0, '$SCRIPT_DIR')
@@ -109,7 +110,7 @@ from sft_train_tpu import resolve_highest_base_checkpoint
 step, path = resolve_highest_base_checkpoint(
     hf_repo='${HF_REPO:-manjukp6/tara}',
     hf_token='${HF_TOKEN:-}',
-    target_work_dir='$(dirname \"$OUTPUT_DIR\")'
+    target_work_dir='$WORK_PARENT'
 )
 print(path)
 "

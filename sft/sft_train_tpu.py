@@ -4409,9 +4409,9 @@ def main():
     parser.add_argument("--max-steps", type=int,
                         default=int(os.environ.get("SFT_MAX_STEPS", "15000")))
     parser.add_argument("--batch-size", type=int,
-                        default=int(os.environ.get("SFT_BATCH_SIZE", "8")))
+                        default=int(os.environ.get("SFT_BATCH_SIZE", "16")))
     parser.add_argument("--grad-accum", type=int,
-                        default=int(os.environ.get("SFT_GRAD_ACCUM", "8")))
+                        default=int(os.environ.get("SFT_GRAD_ACCUM", "32")))
     parser.add_argument("--lr", type=float,
                         default=float(os.environ.get("SFT_LR", "2e-5")))
     parser.add_argument("--max-seq-len", type=int,

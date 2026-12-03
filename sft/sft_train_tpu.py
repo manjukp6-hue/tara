@@ -4215,7 +4215,7 @@ def train_sft_tpu(args):
         labels = batch["labels"]
         seq_len = input_ids.shape[1]
         sin_c, cos_c = build_rope_cache(seq_len, head_dim, rope_theta)
-        return sft_loss_fn(p, input_ids, labels, config, sin_c, cos_c, ce_chunk_size=256)
+        return sft_loss_fn(p, input_ids, labels, config, sin_c, cos_c, ce_chunk_size=512)
 
     def make_train_step(opt, loss_fn):
         def step(params, opt_state, batch):

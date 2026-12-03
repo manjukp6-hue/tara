@@ -1894,7 +1894,7 @@ def init_causal_lm_params(config: Dict[str, Any], rng: jnp.ndarray) -> Dict[str,
 
 def rms_norm(x: jnp.ndarray, weight: jnp.ndarray, eps: float = 1e-5) -> jnp.ndarray:
     var = jnp.mean(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True)
-    return (x * jnp.rsqrt(var + eps) * weight).astype(x.dtype)
+    return (x * jax.lax.rsqrt(var + eps) * weight).astype(x.dtype)
 
 
 def build_rope_cache(seq_len: int, head_dim: int, rope_theta: float = 500000.0) -> Tuple[jnp.ndarray, jnp.ndarray]:

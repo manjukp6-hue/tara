@@ -733,7 +733,7 @@ def init_wm_params(
 
 def rms_norm(x: jnp.ndarray, weight: jnp.ndarray, eps: float = 1e-5) -> jnp.ndarray:
     var = jnp.mean(jnp.square(x), axis=-1, keepdims=True)
-    return x * jnp.rsqrt(var + eps) * weight
+    return x * jax.lax.rsqrt(var + eps) * weight
 
 
 def dynamics_layer_forward(

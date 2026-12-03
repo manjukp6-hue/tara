@@ -1274,6 +1274,12 @@ class JITJsonlSftStreamer:
         labels[:mask_len] = -100
         if not np.any(labels != -100):
             return None
+        if getattr(self, "active_shard", "") != shard:
+            self.active_shard = shard
+            self.active_domain = domain
+            self.active_shard_line = 1
+        else:
+            self.active_shard_line = getattr(self, "active_shard_line", 0) + 1
         return input_ids, labels, domain
 
     def _stream_shard(
@@ -4257,7 +4263,11 @@ def train_sft_tpu(args):
     ema_alpha = 0.05
     t_start = time.time()
     epoch = 0
-    last_best_save_step = -100
+    last_best_save_step = 0
+    step_tokens = 0
+    step_valid_tokens = 0
+    total_tokens_trained = 0
+    total_samples_trained = skip_samples
 
     print(f"[SFT TPU] Starting from step {step}. Max steps: {args.max_steps}. Grad accum: {args.grad_accum}.", flush=True)
 
@@ -4305,6 +4315,9 @@ def train_sft_tpu(args):
             batch_lbl = np.stack(accum_labels[:global_batch])
             accum_ids = accum_ids[global_batch:]
             accum_labels = accum_labels[global_batch:]
+            step_tokens += int(batch_ids.size)
+            step_valid_tokens += int(np.count_nonzero(batch_lbl != -100))
+            total_samples_trained += int(global_batch)
 
             def reshape_for_pmap(x):
                 return x.reshape(n_devices, per_device_batch, *x.shape[1:])
@@ -4348,11 +4361,23 @@ def train_sft_tpu(args):
                 ppl = math.exp(min(cur_loss, 20.0))
                 elapsed = max(time.time() - t_start, 1e-4)
                 t_start = time.time()
+                total_tokens_trained += step_tokens
+                step_speed = step_tokens / elapsed
+                valid_speed = step_valid_tokens / elapsed
+                step_tokens = 0
+                step_valid_tokens = 0
+                cur_shard_name = getattr(jsonl_streamer, "active_shard", "")
+                cur_shard_line = getattr(jsonl_streamer, "active_shard_line", 0)
+                shard_line_log = f"Shard: {cur_shard_name} (Rec {cur_shard_line:,}) | " if cur_shard_name else ""
 
                 print(
                     f"[SFT | Step {step:04d}/{args.max_steps}] "
-                    f"Domain: {domain} | Loss: {cur_loss:.4f} | PPL: {ppl:.2f} | "
-                    f"EMA: {ema_loss:.4f} | {elapsed:.1f}s",
+                    f"Domain: [{domain}] | Loss: {cur_loss:.4f} (EMA: {ema_loss:.4f}) | "
+                    f"PPL: {ppl:.2f} | LR: {args.lr:.2e} | "
+                    f"Speed: {step_speed:.0f} tok/s (valid {valid_speed:.0f} tok/s, {elapsed:.1f}s) | "
+                    f"Tokens: {total_tokens_trained:,} | "
+                    f"{shard_line_log}"
+                    f"Samples: {total_samples_trained:,} | Cores: {n_devices}",
                     flush=True,
                 )
 

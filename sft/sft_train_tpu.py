@@ -2409,7 +2409,7 @@ def save_sft_checkpoint(
     params: Dict,
     opt_state,
     config: Dict[str, Any],
-    tokenizer_path: str,
+    tokenizer_path: Optional[str],
     output_dir: str,
     ledger_path: str,
     step: int,
@@ -2418,27 +2418,32 @@ def save_sft_checkpoint(
     consumed_samples: int = 0,
     is_best: bool = False,
     max_shard_mb: int = 480,
-):
+) -> str:
     """
     Atomically commits SFT checkpoint with part-wise sharding and float16 optimizer state.
 
-    Staging strategy (Kaggle-safe):
-      1. Build all files in a temp dir under /tmp/  (NEVER in /kaggle/working/).
-      2. Atomic rename /tmp/tara_stage_*/  ->  output_dir files.
-      3. Caller triggers background HF/GDrive upload from output_dir via
-         BackgroundUploadWorker — main working folder is never held open.
-
-    Optimizer state:
-      Saved as float16 safetensors (~1.6 GB vs 3.2 GB float32).
-      Cross-platform resume: model weights transfer GPU<->TPU (identical keys).
-      Optimizer state: TPU->TPU resumes warm; GPU->TPU cold-starts (different
-      format). Both are safe and documented.
+    Staging strategy (Kaggle-safe, matches pretraining train_tpu.py):
+      1. Build all files in a temp dir under /kaggle/temp (or /tmp).
+      2. On Kaggle, heavy weights (*.safetensors, *.npy, *.pt, *.bin) stay in the
+         temp staging dir for direct BackgroundUploadWorker upload to HF/GDrive —
+         strictly protecting Kaggle's 20GB /kaggle/working disk limit and avoiding
+         slow cross-filesystem 8GB+ copies. Only lightweight metadata + COMMITTED
+         are copied to output_dir.
+      3. Non-Kaggle: atomically move all files from temp staging -> output_dir.
+      Returns the directory path containing the full checkpoint for upload.
     """
     os.makedirs(output_dir, exist_ok=True)
+    is_kaggle = bool(
+        os.path.exists("/kaggle/temp")
+        or os.path.exists("/kaggle")
+        or os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
+    )
 
-    # Stage entirely in /tmp — zero footprint on /kaggle/working during build
+    # Stage entirely in /kaggle/temp or /tmp — zero heavy footprint on /kaggle/working
     stage_root = _resolve_tmp_staging_root()
-    tmp_dir = tempfile.mkdtemp(prefix=f"tara_sft_stage_{os.getpid()}_", dir=stage_root)
+    tag = "best" if is_best else f"step_{step:04d}"
+    tmp_dir = tempfile.mkdtemp(prefix=f"tara_sft_{tag}_{os.getpid()}_", dir=stage_root)
+    keep_tmp_for_upload = False
 
     try:
         np_params = flatten_params_to_numpy(params)
@@ -2449,7 +2454,7 @@ def save_sft_checkpoint(
         except Exception:
             np.save(os.path.join(tmp_dir, "model_weights.npy"), np_params)
 
-        # Optimizer state: float16 safetensors (~1.6 GB)
+        # Optimizer state: float16 safetensors
         _save_optax_state_bf16(opt_state, os.path.join(tmp_dir, "optimizer_state.safetensors"))
 
         # config.json
@@ -2470,6 +2475,7 @@ def save_sft_checkpoint(
             "is_best": is_best,
             "task": "supervised_fine_tuning",
             "optimizer_state_format": "float16_safetensors",
+            "temp_staging_dir": tmp_dir if is_kaggle else None,
         }
         with open(os.path.join(tmp_dir, "sft_checkpoint_state.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
@@ -2493,8 +2499,20 @@ def save_sft_checkpoint(
         with open(os.path.join(tmp_dir, "COMMITTED"), "w", encoding="utf-8") as f:
             f.write(f"SFT_STEP_{step:08d}\n")
 
-        # Atomic move from /tmp staging -> output_dir
-        # Files land one-by-one atomically; never leaves output_dir half-written
+        if is_kaggle:
+            # Copy ONLY lightweight metadata to /kaggle/working; upload directly from /kaggle/temp
+            for fname in os.listdir(tmp_dir):
+                if fname.endswith((".safetensors", ".npy", ".pt", ".bin")):
+                    continue
+                src = os.path.join(tmp_dir, fname)
+                dst = os.path.join(output_dir, fname)
+                if os.path.isfile(src):
+                    shutil.copy2(src, dst)
+            keep_tmp_for_upload = True
+            print(f"[Checkpoint] Step {step:04d} staged in {tmp_dir} (metadata -> {output_dir}, Loss: {loss:.4f})", flush=True)
+            return tmp_dir
+
+        # Non-Kaggle: atomic move from /tmp staging -> output_dir
         for fname in os.listdir(tmp_dir):
             src = os.path.join(tmp_dir, fname)
             dst = os.path.join(output_dir, fname)
@@ -2503,9 +2521,11 @@ def save_sft_checkpoint(
             shutil.move(src, dst)
 
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if not keep_tmp_for_upload:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     print(f"[Checkpoint] Step {step:04d} -> {output_dir} (Loss: {loss:.4f})", flush=True)
+    return output_dir
 
 
 def load_sft_params(
@@ -3050,7 +3070,7 @@ class BackgroundUploadWorker:
     _lock = threading.Lock()
 
     def __init__(self):
-        self._queue: queue.Queue = queue.Queue(maxsize=16)
+        self._queue: queue.Queue = queue.Queue(maxsize=4)
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="TaraTPUUploadWorker"
         )
@@ -3072,10 +3092,12 @@ class BackgroundUploadWorker:
         is_best: bool,
         gdrive_dir: Optional[str] = None,
         loss: float = 0.0,
+        cleanup_dir: Optional[str] = None,
     ):
         task = dict(
             source_dir=source_dir, hf_repo=hf_repo, hf_token=hf_token,
             step=step, is_best=is_best, gdrive_dir=gdrive_dir, loss=loss,
+            cleanup_dir=cleanup_dir,
         )
         try:
             self._queue.put_nowait(task)
@@ -3087,61 +3109,124 @@ class BackgroundUploadWorker:
         except queue.Full:
             print(f"[Upload Async] Queue full; dropping duplicate for step {step}", flush=True)
 
+    def enqueue_checkpoint(
+        self,
+        params: Dict,
+        opt_state: Any,
+        config: Dict,
+        tokenizer_path: Optional[str],
+        output_dir: str,
+        ledger_path: str,
+        step: int,
+        loss: float,
+        best_loss: float,
+        consumed_samples: int,
+        is_best: bool,
+        max_shard_mb: int,
+        hf_repo: Optional[str],
+        hf_token: Optional[str],
+        gdrive_dir: Optional[str] = None,
+    ):
+        """
+        Offloads BOTH safetensors staging (/kaggle/temp) AND HF/GDrive upload to the
+        background worker thread so JAX training never stalls on multi-GB disk I/O.
+        """
+        task = dict(
+            params=params, opt_state=opt_state, config=config,
+            tokenizer_path=tokenizer_path, output_dir=output_dir,
+            ledger_path=ledger_path, step=step, loss=loss,
+            best_loss=best_loss, consumed_samples=consumed_samples,
+            is_best=is_best, max_shard_mb=max_shard_mb,
+            hf_repo=hf_repo, hf_token=hf_token, gdrive_dir=gdrive_dir,
+        )
+        try:
+            self._queue.put_nowait(task)
+            tag = "BEST" if is_best else f"step_{step:04d}"
+            print(f"[Checkpoint Async] Enqueued {tag} -> /kaggle/temp + HF/GDrive (JAX unblocked)", flush=True)
+        except queue.Full:
+            print(f"[Checkpoint Async] Queue full; skipping async save for step {step}", flush=True)
+
     def _run(self):
         while True:
             try:
                 task = self._queue.get()
                 if task is None:
                     break
-                self._process(task)
-                self._queue.task_done()
+                try:
+                    self._process(task)
+                finally:
+                    self._queue.task_done()
             except Exception as exc:
                 print(f"[Upload Worker Error] {exc}", flush=True)
 
     def _process(self, task: dict):
-        source_dir = task["source_dir"]
         hf_repo = task.get("hf_repo")
         hf_token = task.get("hf_token")
         step = task["step"]
         is_best = task["is_best"]
         gdrive_dir = task.get("gdrive_dir")
-        loss = task.get("loss", 0.0)
+        cleanup_dir = task.get("cleanup_dir")
 
-        # --- HF upload ---
-        if hf_repo and hf_token:
-            try:
-                from huggingface_hub import HfApi
-                api = HfApi(token=hf_token)
-                prefix = "nural_sft/best_milestone" if is_best else f"nural_sft/step_{step:04d}"
-                t0 = time.time()
-                api.upload_folder(
-                    folder_path=source_dir,
-                    repo_id=hf_repo,
-                    repo_type="model",
-                    path_in_repo=prefix,
-                    token=hf_token,
-                )
-                print(f"[Upload Worker] HF done: {hf_repo}:{prefix} ({time.time()-t0:.1f}s)", flush=True)
-            except Exception as e:
-                print(f"[Upload Worker] HF failed for step {step}: {e}", flush=True)
+        if "params" in task:
+            output_dir = task["output_dir"]
+            source_dir = save_sft_checkpoint(
+                task.pop("params"),
+                task.pop("opt_state"),
+                task["config"],
+                task["tokenizer_path"],
+                output_dir,
+                task["ledger_path"],
+                step,
+                task["loss"],
+                task["best_loss"],
+                task["consumed_samples"],
+                is_best=is_best,
+                max_shard_mb=task["max_shard_mb"],
+            )
+            if source_dir != output_dir:
+                cleanup_dir = source_dir
+        else:
+            source_dir = task["source_dir"]
 
-        # --- GDrive upload ---
-        if gdrive_dir and os.path.exists(gdrive_dir):
-            try:
-                dest = os.path.join(
-                    gdrive_dir,
-                    "best_milestone" if is_best else f"step_{step:04d}",
-                )
-                os.makedirs(dest, exist_ok=True)
-                for item in os.listdir(source_dir):
-                    if item.endswith((".safetensors", ".json", ".npy", ".pt", "COMMITTED")):
-                        s = os.path.join(source_dir, item)
-                        d = os.path.join(dest, item)
-                        if os.path.isfile(s):
-                            shutil.copy2(s, d)
-                print(f"[Upload Worker] GDrive done: {dest}", flush=True)
-            except Exception as e:
-                print(f"[Upload Worker] GDrive failed for step {step}: {e}", flush=True)
+        try:
+            # --- HF upload ---
+            if hf_repo and hf_token:
+                try:
+                    from huggingface_hub import HfApi
+                    api = HfApi(token=hf_token)
+                    prefix = "nural_sft/best_milestone" if is_best else f"nural_sft/step_{step:04d}"
+                    t0 = time.time()
+                    api.upload_folder(
+                        folder_path=source_dir,
+                        repo_id=hf_repo,
+                        repo_type="model",
+                        path_in_repo=prefix,
+                        token=hf_token,
+                    )
+                    print(f"[Upload Worker] HF done: {hf_repo}:{prefix} ({time.time()-t0:.1f}s)", flush=True)
+                except Exception as e:
+                    print(f"[Upload Worker] HF failed for step {step}: {e}", flush=True)
+
+            # --- GDrive upload ---
+            if gdrive_dir and os.path.exists(gdrive_dir):
+                try:
+                    dest = os.path.join(
+                        gdrive_dir,
+                        "best_milestone" if is_best else f"step_{step:04d}",
+                    )
+                    os.makedirs(dest, exist_ok=True)
+                    for item in os.listdir(source_dir):
+                        if item.endswith((".safetensors", ".json", ".npy", ".pt", "COMMITTED")):
+                            s = os.path.join(source_dir, item)
+                            d = os.path.join(dest, item)
+                            if os.path.isfile(s):
+                                shutil.copy2(s, d)
+                    print(f"[Upload Worker] GDrive done: {dest}", flush=True)
+                except Exception as e:
+                    print(f"[Upload Worker] GDrive failed for step {step}: {e}", flush=True)
+        finally:
+            if cleanup_dir and os.path.exists(cleanup_dir):
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
 
     def wait_all(self, timeout: float = 300.0):
         """Block until all queued uploads finish (call at training end)."""
@@ -4409,17 +4494,13 @@ def train_sft_tpu(args):
                     last_best_save_step = step
                     print(f"[Milestone] >>> Best SFT Loss: {best_loss:.4f} <<<", flush=True)
                     os.makedirs(best_milestone_dir, exist_ok=True)
-                    save_sft_checkpoint(
-                        params, opt_state, config, tok_path, best_milestone_dir, ledger_path,
-                        step, cur_loss, best_loss, step * args.grad_accum * global_batch, is_best=True,
+                    uploader.enqueue_checkpoint(
+                        params=params, opt_state=opt_state, config=config, tokenizer_path=tok_path,
+                        output_dir=best_milestone_dir, ledger_path=ledger_path,
+                        step=step, loss=cur_loss, best_loss=best_loss,
+                        consumed_samples=step * args.grad_accum * global_batch, is_best=True,
                         max_shard_mb=args.max_shard_mb,
-                    )
-                    # Async upload from committed dir — never blocks JAX
-                    uploader.enqueue(
-                        source_dir=best_milestone_dir,
-                        hf_repo=args.hf_repo, hf_token=args.hf_token,
-                        step=step, is_best=True,
-                        gdrive_dir=gdrive_dir, loss=cur_loss,
+                        hf_repo=args.hf_repo, hf_token=args.hf_token, gdrive_dir=gdrive_dir,
                     )
 
                 # --- Regular Checkpoint ---
@@ -4433,17 +4514,13 @@ def train_sft_tpu(args):
                         )
                     else:
                         step_ckpt_dir = os.path.join(args.output_dir, f"step_{step:04d}")
-                        save_sft_checkpoint(
-                            params, opt_state, config, tok_path, step_ckpt_dir, ledger_path,
-                            step, cur_loss, best_loss, step * args.grad_accum * global_batch, is_best=False,
+                        uploader.enqueue_checkpoint(
+                            params=params, opt_state=opt_state, config=config, tokenizer_path=tok_path,
+                            output_dir=step_ckpt_dir, ledger_path=ledger_path,
+                            step=step, loss=cur_loss, best_loss=best_loss,
+                            consumed_samples=step * args.grad_accum * global_batch, is_best=False,
                             max_shard_mb=args.max_shard_mb,
-                        )
-                        # Async upload from committed dir
-                        uploader.enqueue(
-                            source_dir=step_ckpt_dir,
-                            hf_repo=args.hf_repo, hf_token=args.hf_token,
-                            step=step, is_best=False,
-                            gdrive_dir=gdrive_dir, loss=cur_loss,
+                            hf_repo=args.hf_repo, hf_token=args.hf_token, gdrive_dir=gdrive_dir,
                         )
                         prune_old_sft_checkpoints(args.output_dir, keep_n=2)
                         prune_old_hf_sft_checkpoints(args.hf_repo, args.hf_token, keep_n=2)
@@ -4493,15 +4570,16 @@ def train_sft_tpu(args):
         opt_state_rep,
     )
     final_loss = ema_loss if ema_loss is not None else 0.0
-    save_sft_checkpoint(
+    final_upload_src = save_sft_checkpoint(
         params, opt_state, config, tok_path, args.output_dir, ledger_path,
         step, final_loss, best_loss, step * args.grad_accum * global_batch, is_best=False,
         max_shard_mb=args.max_shard_mb,
     )
     uploader.enqueue(
-        source_dir=args.output_dir,
+        source_dir=final_upload_src,
         hf_repo=args.hf_repo, hf_token=args.hf_token,
         step=step, is_best=False, gdrive_dir=gdrive_dir, loss=final_loss,
+        cleanup_dir=(final_upload_src if final_upload_src != args.output_dir else None),
     )
     ledger.save()
 

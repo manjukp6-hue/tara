@@ -1860,28 +1860,28 @@ def init_causal_lm_params(config: Dict[str, Any], rng: jnp.ndarray) -> Dict[str,
     def glorot(key, shape):
         fan_in, fan_out = shape[-1], shape[0]
         std = math.sqrt(2.0 / (fan_in + fan_out))
-        return random.normal(key, shape, dtype=jnp.float32) * std
+        return (random.normal(key, shape, dtype=jnp.bfloat16) * std).astype(jnp.bfloat16)
 
     params: Dict[str, Any] = {}
 
     rng, k = random.split(rng)
-    params["model.embed_tokens.weight"] = random.normal(k, (vocab_size, hidden_size), dtype=jnp.float32) * 0.02
+    params["model.embed_tokens.weight"] = (random.normal(k, (vocab_size, hidden_size), dtype=jnp.bfloat16) * 0.02).astype(jnp.bfloat16)
 
     for l in range(num_layers):
         rng, *ks = random.split(rng, 10)
         p = f"model.layers.{l}"
-        params[f"{p}.input_layernorm.weight"] = jnp.ones(hidden_size, dtype=jnp.float32)
+        params[f"{p}.input_layernorm.weight"] = jnp.ones(hidden_size, dtype=jnp.bfloat16)
         params[f"{p}.self_attn.q_proj.weight"] = glorot(ks[0], (q_dim, hidden_size))
         params[f"{p}.self_attn.k_proj.weight"] = glorot(ks[1], (kv_dim, hidden_size))
         params[f"{p}.self_attn.v_proj.weight"] = glorot(ks[2], (kv_dim, hidden_size))
         params[f"{p}.self_attn.o_proj.weight"] = glorot(ks[3], (hidden_size, q_dim))
-        params[f"{p}.post_attention_layernorm.weight"] = jnp.ones(hidden_size, dtype=jnp.float32)
+        params[f"{p}.post_attention_layernorm.weight"] = jnp.ones(hidden_size, dtype=jnp.bfloat16)
         params[f"{p}.mlp.gate_proj.weight"] = glorot(ks[4], (intermediate_size, hidden_size))
         params[f"{p}.mlp.up_proj.weight"] = glorot(ks[5], (intermediate_size, hidden_size))
         params[f"{p}.mlp.down_proj.weight"] = glorot(ks[6], (hidden_size, intermediate_size))
 
     rng, k = random.split(rng)
-    params["model.norm.weight"] = jnp.ones(hidden_size, dtype=jnp.float32)
+    params["model.norm.weight"] = jnp.ones(hidden_size, dtype=jnp.bfloat16)
     # Tied lm_head: same array object as embed_tokens
     params["lm_head.weight"] = params["model.embed_tokens.weight"]
 
@@ -4053,7 +4053,7 @@ def train_sft_tpu(args):
         # Build optimizer template first so we can try warm restore
         _opt_tmp = optax.chain(
             optax.clip_by_global_norm(1.0),
-            optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5),
+            optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5, mu_dtype=jnp.bfloat16),
         )
         _opt_state_tmp = _opt_tmp.init(params)
         params, start_step, best_loss, restored_opt = load_sft_params(
@@ -4078,7 +4078,7 @@ def train_sft_tpu(args):
                     if k == "lm_head.weight":
                         continue
                     if k in loaded and loaded[k].shape == np.array(params[k]).shape:
-                        params[k] = jnp.array(loaded[k], dtype=jnp.float32)
+                        params[k] = jnp.array(loaded[k], dtype=jnp.bfloat16)
                 if tie_weights:
                     params["lm_head.weight"] = params["model.embed_tokens.weight"]
                 print("[Model] Base weights loaded from model.safetensors", flush=True)
@@ -4098,34 +4098,36 @@ def train_sft_tpu(args):
                     if k == "lm_head.weight":
                         continue
                     if k in merged and merged[k].shape == np.array(params[k]).shape:
-                        params[k] = jnp.array(merged[k], dtype=jnp.float32)
+                        params[k] = jnp.array(merged[k], dtype=jnp.bfloat16)
                 if tie_weights:
                     params["lm_head.weight"] = params["model.embed_tokens.weight"]
                 print("[Model] Base weights loaded from sharded safetensors.", flush=True)
             except Exception as e:
                 print(f"[Model] Could not load sharded base weights: {e}", flush=True)
 
-    # --- Optimizer ---
+    # --- Optimizer (bfloat16 params + mu_dtype=bfloat16 to fit comfortably in 16GB TPU HBM) ---
     base_optimizer = optax.chain(
         optax.clip_by_global_norm(1.0),
-        optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5),
+        optax.adamw(learning_rate=args.lr, weight_decay=0.01, b1=0.9, b2=0.95, eps=1e-5, mu_dtype=jnp.bfloat16),
     )
     if args.grad_accum > 1:
         optimizer = optax.MultiSteps(base_optimizer, every_k_schedule=args.grad_accum)
     else:
         optimizer = base_optimizer
-    opt_state = restored_opt if restored_opt is not None else optimizer.init(params)
-    if restored_opt is not None:
-        print("[Optimizer] Warm resumed from saved state (TPU->TPU).", flush=True)
-    else:
-        print("[Optimizer] Cold-started (new run or GPU->TPU cross-resume).", flush=True)
 
     # Background upload worker (never blocks JAX)
     uploader = BackgroundUploadWorker.get_instance()
 
-    # --- pmap setup ---
+    # --- pmap setup (replicate params first and free host/device0 copy before optimizer init) ---
     params_rep = jax.device_put_replicated(params, devices)
-    opt_state_rep = jax.device_put_replicated(opt_state, devices)
+    del params
+    if restored_opt is not None:
+        opt_state_rep = jax.device_put_replicated(restored_opt, devices)
+        del restored_opt
+        print("[Optimizer] Warm resumed from saved state (TPU->TPU).", flush=True)
+    else:
+        opt_state_rep = jax.pmap(optimizer.init)(params_rep)
+        print("[Optimizer] Cold-started directly across TPU devices (bfloat16 HBM-safe).", flush=True)
 
     def _loss_fn(p, batch):
         input_ids = batch["input_ids"]

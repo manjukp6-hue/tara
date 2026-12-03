@@ -2153,7 +2153,7 @@ def _resolve_tmp_staging_root() -> str:
     if env_override:
         os.makedirs(env_override, exist_ok=True)
         return env_override
-    for candidate in ("/tmp", tempfile.gettempdir()):
+    for candidate in ("/kaggle/temp", "/tmp", tempfile.gettempdir()):
         try:
             os.makedirs(candidate, exist_ok=True)
             probe = os.path.join(candidate, f".tara_probe_{os.getpid()}")

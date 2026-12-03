@@ -298,39 +298,160 @@ class SftShardLedger:
 # 5. STANDALONE TOKENIZER WRAPPER
 # ===========================================================================
 
+class _TokenizerOutput:
+    def __init__(self, ids: List[int]):
+        self.ids = ids
+
+    def __iter__(self):
+        return iter(self.ids)
+
+    def __len__(self):
+        return len(self.ids)
+
+    def __getitem__(self, idx):
+        return self.ids[idx]
+
+
+_TARA_SPECIAL_TOKENS = [
+    "<|pad|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|unk|>",
+    "<|creator_auth|>",
+    "<|tara_rule|>",
+    "<|tara_exec|>",
+    "<|tara_skill|>",
+    "<|tara_memory|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "[STATE]",
+    "[ACTION]",
+    "[NEXT_STATE]",
+    "[EOS]",
+]
+
+
 class StandaloneTaraTokenizer:
     """
-    Wraps HuggingFace tokenizers library Tokenizer.
-    Provides same interface as GPU TaraNativeTokenizer:
+    Loads HuggingFace tokenizers JSON or TARA native vocab JSON.
+    Provides:
       .encode(text) -> obj with .ids
       .decode(ids) -> str
-      im_end_id  attribute
+      .im_end_id, .pad_id, .vocab_size attributes
     """
 
     def __init__(self, tokenizer_path: str):
+        self._tok = None
+        self.token_to_id: Dict[str, int] = {}
+        self.id_to_token: Dict[int, str] = {}
+
+        # 1. Try Hugging Face C/Rust tokenizer first
         try:
             from tokenizers import Tokenizer as HFTokenizer
-        except ImportError:
-            raise ImportError("Install tokenizers: pip install tokenizers")
-        self._tok = HFTokenizer.from_file(tokenizer_path)
-        self._tok.no_truncation()
-        self._tok.no_padding()
+            self._tok = HFTokenizer.from_file(tokenizer_path)
+            self._tok.no_truncation()
+            self._tok.no_padding()
+            vocab = self._tok.get_vocab()
+            self.im_end_id = vocab.get("<|im_end|>", vocab.get("</s>", 2))
+            self.pad_id = vocab.get("<|pad|>", vocab.get("<pad>", 0))
+            self.vocab_size = self._tok.get_vocab_size()
+            return
+        except Exception:
+            self._tok = None
 
-        # Resolve <|im_end|> token id
-        vocab = self._tok.get_vocab()
-        self.im_end_id = vocab.get("<|im_end|>", vocab.get("</s>", 2))
-        self.pad_id = vocab.get("<|pad|>", vocab.get("<pad>", 0))
-        self.vocab_size = self._tok.get_vocab_size()
+        # 2. Fallback: TARA native tokenizer JSON format
+        with open(tokenizer_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        vocab_map = None
+        if isinstance(data, dict) and isinstance(data.get("vocab"), dict):
+            vocab_map = data["vocab"]
+        elif isinstance(data, dict) and isinstance(data.get("model"), dict) and isinstance(data["model"].get("vocab"), dict):
+            vocab_map = data["model"]["vocab"]
+        elif isinstance(data, dict) and len(data) > 0 and all(isinstance(v, int) for v in list(data.values())[:10]):
+            vocab_map = data
+
+        if not vocab_map:
+            raise ValueError(f"Could not load valid tokenizer from {tokenizer_path}")
+
+        self.token_to_id = vocab_map
+        self.id_to_token = {v: k for k, v in vocab_map.items()}
+        self.vocab_size = len(vocab_map)
+        self.max_token_len = max((len(k) for k in vocab_map.keys()), default=1)
+        self.unk_id = vocab_map.get("<|unk|>", vocab_map.get("<unk>", 0))
+        self.pad_id = vocab_map.get("<|pad|>", vocab_map.get("<pad>", 0))
+        self.im_start_id = vocab_map.get("<|im_start|>", 1)
+        self.im_end_id = vocab_map.get("<|im_end|>", vocab_map.get("</s>", 2))
+
+        self.byte_to_id: List[Optional[int]] = [None] * 256
+        self.id_to_byte: Dict[int, int] = {}
+        for b in range(256):
+            for fmt_tok in (f"<0x{b:02X}>", f"<0x{b:02x}>", f"<tok_{b}>"):
+                if fmt_tok in self.token_to_id:
+                    bid = self.token_to_id[fmt_tok]
+                    self.byte_to_id[b] = bid
+                    self.id_to_byte[bid] = b
+                    break
 
     @classmethod
     def from_file(cls, tokenizer_path: str) -> "StandaloneTaraTokenizer":
         return cls(tokenizer_path)
 
     def encode(self, text: str):
-        return self._tok.encode(text)
+        if self._tok is not None:
+            return self._tok.encode(text)
+
+        ids: List[int] = []
+        n = len(text)
+        i = 0
+        while i < n:
+            matched_special = False
+            for sp in _TARA_SPECIAL_TOKENS:
+                if text.startswith(sp, i) and sp in self.token_to_id:
+                    ids.append(self.token_to_id[sp])
+                    i += len(sp)
+                    matched_special = True
+                    break
+            if matched_special:
+                continue
+
+            matched = False
+            max_search_len = min(self.max_token_len, n - i)
+            for length in range(max_search_len, 0, -1):
+                sub = text[i : i + length]
+                if sub in self.token_to_id:
+                    tid = self.token_to_id[sub]
+                    if tid not in self.id_to_byte:
+                        ids.append(tid)
+                        i += length
+                        matched = True
+                        break
+
+            if not matched:
+                ch = text[i]
+                i += 1
+                if not self.id_to_byte:
+                    ids.append(self.unk_id)
+                else:
+                    for b in ch.encode("utf-8"):
+                        byte_id = self.byte_to_id[b]
+                        ids.append(byte_id if byte_id is not None else self.unk_id)
+
+        return _TokenizerOutput(ids)
 
     def decode(self, ids: List[int]) -> str:
-        return self._tok.decode(ids, skip_special_tokens=False)
+        if self._tok is not None:
+            return self._tok.decode(ids, skip_special_tokens=False)
+
+        byte_buf = bytearray()
+        for token_id in ids:
+            if token_id in self.id_to_byte:
+                byte_buf.append(self.id_to_byte[token_id])
+            elif token_id in self.id_to_token:
+                byte_buf.extend(self.id_to_token[token_id].encode("utf-8"))
+        return byte_buf.decode("utf-8", errors="replace")
 
 
 # ===========================================================================

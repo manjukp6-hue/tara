@@ -2199,7 +2199,7 @@ def _save_optax_state_bf16(opt_state, path: str):
         for i, leaf in enumerate(leaves):
             try:
                 arr = np.asarray(leaf)
-                if arr.dtype in (np.float32, np.float64):
+                if not np.issubdtype(arr.dtype, np.integer) and arr.dtype != np.bool_ and arr.dtype != np.uint8:
                     arr = arr.astype(np.float16)
                 if arr.ndim == 0:
                     arr = arr.reshape(1)
@@ -3843,7 +3843,7 @@ def run_sft_benchmark(
             embed_weight = params["lm_head.weight"]
             logits = h_shift.astype(jnp.float32) @ embed_weight.astype(jnp.float32).T
             probe_loss = float(jnp.mean(
-                jax.nn.sparse_softmax_cross_entropy_with_logits(logits=logits, labels=lbl_t)
+                optax.softmax_cross_entropy_with_integer_labels(logits=logits, labels=lbl_t)
             ))
             probe_ppl = math.exp(min(probe_loss, 20.0))
             pred_ids_arr = jnp.argmax(logits, axis=-1)

@@ -4355,9 +4355,19 @@ def train_sft_tpu(args):
                     flush=True,
                 )
 
-                # Pull params and opt_state for checkpoint/benchmark (from device 0)
-                params = jax.tree_util.tree_map(lambda x: x[0], params_rep)
-                opt_state = jax.tree_util.tree_map(lambda x: x[0], opt_state_rep)
+                # Pull params and opt_state directly to CPU NumPy (zero TPU HBM allocation)
+                def _pull_cpu(tree):
+                    return jax.tree_util.tree_map(
+                        lambda x: np.asarray(jax.device_get(x.addressable_shards[0].data))[0]
+                        if hasattr(x, "addressable_shards") and x.addressable_shards
+                        else np.asarray(jax.device_get(x))[0],
+                        tree,
+                    )
+
+                need_ckpt = (cur_loss < best_loss and (best_loss - cur_loss >= 0.005 or step >= args.max_steps)) or (step % args.checkpoint_interval == 0)
+                need_eval = (step % args.probe_interval == 0) or (step % args.benchmark_interval == 0)
+                params = _pull_cpu(params_rep) if (need_ckpt or need_eval) else None
+                opt_state = _pull_cpu(opt_state_rep) if need_ckpt else None
 
                 # --- Best Milestone ---
                 if cur_loss < best_loss and (best_loss - cur_loss >= 0.005 or step >= args.max_steps):
@@ -4433,9 +4443,19 @@ def train_sft_tpu(args):
             if step >= args.max_steps:
                 break
 
-    # Final save
-    params = jax.tree_util.tree_map(lambda x: x[0], params_rep)
-    opt_state = jax.tree_util.tree_map(lambda x: x[0], opt_state_rep)
+    # Final save (pull directly to CPU NumPy to avoid TPU HBM allocation)
+    params = jax.tree_util.tree_map(
+        lambda x: np.asarray(jax.device_get(x.addressable_shards[0].data))[0]
+        if hasattr(x, "addressable_shards") and x.addressable_shards
+        else np.asarray(jax.device_get(x))[0],
+        params_rep,
+    )
+    opt_state = jax.tree_util.tree_map(
+        lambda x: np.asarray(jax.device_get(x.addressable_shards[0].data))[0]
+        if hasattr(x, "addressable_shards") and x.addressable_shards
+        else np.asarray(jax.device_get(x))[0],
+        opt_state_rep,
+    )
     final_loss = ema_loss if ema_loss is not None else 0.0
     save_sft_checkpoint(
         params, opt_state, config, tok_path, args.output_dir, ledger_path,

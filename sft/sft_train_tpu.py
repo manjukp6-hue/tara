@@ -2883,29 +2883,41 @@ def resolve_highest_sft_checkpoint(
     if gdrive_dir:
         scan_root(gdrive_dir)
 
-    # HF scan
+    # HF scan (checks both nural_sft/step_XXXX and nural_sft/best_milestone)
     if hf_repo and not candidates:
         try:
-            from huggingface_hub import HfApi
+            from huggingface_hub import HfApi, snapshot_download
             api = HfApi(token=hf_token)
             files = api.list_repo_files(hf_repo, repo_type="model")
+            hf_prefixes: List[Tuple[str, str]] = []
             steps_found = []
+            has_best_milestone = False
             for f in files:
                 m = re.search(r"nural_sft/step_(\d+)/", f)
                 if m:
                     steps_found.append(int(m.group(1)))
+                elif f.startswith("nural_sft/best_milestone/"):
+                    has_best_milestone = True
             if steps_found:
                 max_step = max(steps_found)
-                from huggingface_hub import snapshot_download
-                dl_dir = os.path.join(local_output_dir, f"hf_step_{max_step:04d}")
+                hf_prefixes.append((f"nural_sft/step_{max_step:04d}", f"hf_step_{max_step:04d}"))
+            if has_best_milestone:
+                hf_prefixes.append(("nural_sft/best_milestone", "hf_best_milestone"))
+
+            dl_root = _resolve_tmp_staging_root() if (
+                os.path.exists("/kaggle/temp") or os.path.exists("/kaggle") or os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
+            ) else local_output_dir
+
+            for prefix, folder_name in hf_prefixes:
+                dl_dir = os.path.join(dl_root, folder_name)
                 snapshot_download(
                     repo_id=hf_repo,
                     repo_type="model",
                     local_dir=dl_dir,
-                    allow_patterns=[f"nural_sft/step_{max_step:04d}/*"],
+                    allow_patterns=[f"{prefix}/*"],
                     token=hf_token,
                 )
-                sub = os.path.join(dl_dir, f"nural_sft/step_{max_step:04d}")
+                sub = os.path.join(dl_dir, prefix)
                 target = sub if os.path.isdir(sub) else dl_dir
                 s, l, bl = _extract_meta(target)
                 if s > 0:

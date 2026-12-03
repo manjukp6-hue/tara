@@ -4415,7 +4415,7 @@ def main():
     parser.add_argument("--lr", type=float,
                         default=float(os.environ.get("SFT_LR", "2e-5")))
     parser.add_argument("--max-seq-len", type=int,
-                        default=int(os.environ.get("SFT_MAX_SEQ_LEN", "1024")))
+                        default=int(os.environ.get("SFT_MAX_SEQ_LEN", "2048")))
     parser.add_argument("--max-shard-mb", type=int,
                         default=int(os.environ.get("SFT_MAX_SHARD_MB", "480")),
                         help="Max megabytes per model safetensors shard (default: 480)")

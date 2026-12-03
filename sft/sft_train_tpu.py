@@ -4089,7 +4089,6 @@ def train_sft_tpu(args):
                 print(f"[Model] Could not load base weights: {e}", flush=True)
         elif os.path.exists(base_idx):
             try:
-                import gc
                 from safetensors.numpy import load_file
                 with open(base_idx, "r") as f:
                     idx_data = json.load(f)
@@ -4101,12 +4100,11 @@ def train_sft_tpu(args):
                         sh_dict = load_file(sh_path)
                         for k, arr in sh_dict.items():
                             if k != "lm_head.weight" and k in params and arr.shape == params[k].shape:
-                                params[k] = jnp.array(arr, dtype=jnp.bfloat16)
+                                params[k] = arr
                         del sh_dict
-                        gc.collect()
                 if tie_weights:
                     params["lm_head.weight"] = params["model.embed_tokens.weight"]
-                print("[Model] Base weights loaded from sharded safetensors.", flush=True)
+                print("[Model] Base weights loaded from sharded safetensors (CPU staged).", flush=True)
             except Exception as e:
                 print(f"[Model] Could not load sharded base weights: {e}", flush=True)
 
@@ -4128,7 +4126,7 @@ def train_sft_tpu(args):
         mesh = jax.sharding.Mesh(np.array(devices), ("devices",))
         sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("devices"))
         def _rep(x):
-            x_arr = jnp.asarray(x)
+            x_arr = jnp.asarray(x, dtype=jnp.bfloat16) if hasattr(x, "dtype") and np.issubdtype(np.asarray(x).dtype, np.floating) else jnp.asarray(x)
             per_dev = [jax.device_put(x_arr[None, ...], d) for d in devices]
             return jax.make_array_from_single_device_arrays((len(devices),) + x_arr.shape, sharding, per_dev)
         return jax.tree_util.tree_map(_rep, tree)

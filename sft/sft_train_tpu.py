@@ -4093,15 +4093,15 @@ def train_sft_tpu(args):
                 from safetensors.numpy import load_file
                 with open(base_idx, "r") as f:
                     idx_data = json.load(f)
-                for sh in sorted(set(idx_data.get("weight_map", {}).values())):
+                shard_files = sorted(set(idx_data.get("weight_map", {}).values()))
+                for idx_s, sh in enumerate(shard_files, 1):
                     sh_path = os.path.join(args.model_dir, sh)
                     if os.path.exists(sh_path):
+                        print(f"[Model] Loading shard {idx_s}/{len(shard_files)}: {sh}", flush=True)
                         sh_dict = load_file(sh_path)
-                        for k in params:
-                            if k == "lm_head.weight":
-                                continue
-                            if k in sh_dict and sh_dict[k].shape == params[k].shape:
-                                params[k] = jnp.array(sh_dict[k], dtype=jnp.bfloat16)
+                        for k, arr in sh_dict.items():
+                            if k != "lm_head.weight" and k in params and arr.shape == params[k].shape:
+                                params[k] = jnp.array(arr, dtype=jnp.bfloat16)
                         del sh_dict
                         gc.collect()
                 if tie_weights:

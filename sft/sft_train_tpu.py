@@ -1983,11 +1983,30 @@ def tara_layer_forward_from_dict(
         v = jnp.repeat(v, gqa_ratio, axis=1)
 
     scale = 1.0 / math.sqrt(head_dim)
-    scores = jnp.einsum("bhsd,bhtd->bhst", q, k) * scale
-    scores = jnp.where(causal_mask[None, None], scores, jnp.finfo(scores.dtype).min)
-    attn_w = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(x.dtype)
-    attn_out = jnp.einsum("bhst,bhtd->bhsd", attn_w, v)
-    attn_out = attn_out.transpose(0, 2, 1, 3).reshape(b, seq, num_heads * head_dim)
+    q_chunk_sz = 512
+    if seq % q_chunk_sz == 0 and seq > q_chunk_sz:
+        n_q_chunks = seq // q_chunk_sz
+        q_chunks = q.reshape(b, num_heads, n_q_chunks, q_chunk_sz, head_dim).transpose(2, 0, 1, 3, 4)
+        q_pos_chunks = jnp.arange(seq).reshape(n_q_chunks, q_chunk_sz)
+        k_pos = jnp.arange(seq)
+
+        def _attn_q_chunk(_, qc_inp):
+            q_c, q_p = qc_inp
+            sc = jnp.einsum("bhqd,bhkd->bhqk", q_c, k) * scale
+            m_c = k_pos[None, :] <= q_p[:, None]
+            sc = jnp.where(m_c[None, None], sc, jnp.finfo(sc.dtype).min)
+            aw = jax.nn.softmax(sc.astype(jnp.float32), axis=-1).astype(x.dtype)
+            oc = jnp.einsum("bhqk,bhkd->bhqd", aw, v)
+            return None, oc
+
+        _, out_chunks = jax.lax.scan(_attn_q_chunk, None, (q_chunks, q_pos_chunks))
+        attn_out = out_chunks.transpose(1, 0, 3, 2, 4).reshape(b, seq, num_heads * head_dim)
+    else:
+        scores = jnp.einsum("bhsd,bhtd->bhst", q, k) * scale
+        scores = jnp.where(causal_mask[None, None], scores, jnp.finfo(scores.dtype).min)
+        attn_w = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(x.dtype)
+        attn_out = jnp.einsum("bhst,bhtd->bhsd", attn_w, v)
+        attn_out = attn_out.transpose(0, 2, 1, 3).reshape(b, seq, num_heads * head_dim)
     x = x + jnp.einsum("bsh,oh->bso", attn_out, w("self_attn.o_proj.weight"))
 
     h_norm2 = rms_norm(x, w("post_attention_layernorm.weight"), rms_eps)
@@ -4194,7 +4213,7 @@ def train_sft_tpu(args):
         labels = batch["labels"]
         seq_len = input_ids.shape[1]
         sin_c, cos_c = build_rope_cache(seq_len, head_dim, rope_theta)
-        return sft_loss_fn(p, input_ids, labels, config, sin_c, cos_c, ce_chunk_size=512)
+        return sft_loss_fn(p, input_ids, labels, config, sin_c, cos_c, ce_chunk_size=256)
 
     def make_train_step(opt, loss_fn):
         def step(params, opt_state, batch):

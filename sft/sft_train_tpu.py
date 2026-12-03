@@ -1333,8 +1333,9 @@ class JITJsonlSftStreamer:
                 import pyarrow.parquet as pq
                 pf = pq.ParquetFile(shard_path)
                 cur_row = 0
-                for batch in pf.iter_batches(batch_size=128):
+                for batch in pf.iter_batches(batch_size=8):
                     df = batch.to_pydict()
+                    del batch
                     keys = list(df.keys())
                     n_rows = len(df[keys[0]]) if keys else 0
                     for r in range(n_rows):
@@ -1628,7 +1629,8 @@ class JITJsonlSftStreamer:
                         pass
 
                 with tarfile.open(shard_path, "r:*") as tf:
-                    for member in tf.getmembers():
+                    for member in tf:
+                        tf.members.clear()
                         if not member.isfile():
                             continue
                         m_lower = member.name.lower()
@@ -4072,13 +4074,16 @@ def train_sft_tpu(args):
         base_idx = os.path.join(args.model_dir, "model.safetensors.index.json")
         if os.path.exists(base_sf):
             try:
+                import gc
                 from safetensors.numpy import load_file
                 loaded = load_file(base_sf)
                 for k in params:
                     if k == "lm_head.weight":
                         continue
-                    if k in loaded and loaded[k].shape == np.array(params[k]).shape:
+                    if k in loaded and loaded[k].shape == params[k].shape:
                         params[k] = jnp.array(loaded[k], dtype=jnp.bfloat16)
+                del loaded
+                gc.collect()
                 if tie_weights:
                     params["lm_head.weight"] = params["model.embed_tokens.weight"]
                 print("[Model] Base weights loaded from model.safetensors", flush=True)
@@ -4086,19 +4091,21 @@ def train_sft_tpu(args):
                 print(f"[Model] Could not load base weights: {e}", flush=True)
         elif os.path.exists(base_idx):
             try:
+                import gc
                 from safetensors.numpy import load_file
                 with open(base_idx, "r") as f:
                     idx_data = json.load(f)
-                merged: Dict[str, np.ndarray] = {}
-                for sh in set(idx_data.get("weight_map", {}).values()):
+                for sh in sorted(set(idx_data.get("weight_map", {}).values())):
                     sh_path = os.path.join(args.model_dir, sh)
                     if os.path.exists(sh_path):
-                        merged.update(load_file(sh_path))
-                for k in params:
-                    if k == "lm_head.weight":
-                        continue
-                    if k in merged and merged[k].shape == np.array(params[k]).shape:
-                        params[k] = jnp.array(merged[k], dtype=jnp.bfloat16)
+                        sh_dict = load_file(sh_path)
+                        for k in params:
+                            if k == "lm_head.weight":
+                                continue
+                            if k in sh_dict and sh_dict[k].shape == params[k].shape:
+                                params[k] = jnp.array(sh_dict[k], dtype=jnp.bfloat16)
+                        del sh_dict
+                        gc.collect()
                 if tie_weights:
                     params["lm_head.weight"] = params["model.embed_tokens.weight"]
                 print("[Model] Base weights loaded from sharded safetensors.", flush=True)

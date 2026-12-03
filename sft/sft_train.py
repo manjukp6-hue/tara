@@ -37,15 +37,22 @@ for p in (REPO_ROOT, TRAINING_DIR, SCRIPT_DIR):
         sys.path.insert(0, p)
 
 from model_dataset import TaraForCausalLM, TaraNativeTokenizer
-from gdrive_sync import is_checkpoint_loss_healthy, extract_checkpoint_loss_health
+from gdrive_sync import (
+    is_checkpoint_loss_healthy,
+    extract_checkpoint_loss_health,
+    save_safetensors_sharded,
+    resolve_max_shard_size_bytes,
+)
 from sft_dataset import (
     CANONICAL_DOMAINS,
-    BinaryCacheSftDataset,
     MultiDomainSftDataset,
     SftShardLedger,
     format_chat_prompt,
     normalize_domain,
     parse_domain_weights,
+    discover_sft_shards,
+    list_hf_sft_shards,
+    jit_download_single_sft_shard,
 )
 
 
@@ -145,9 +152,9 @@ def resolve_highest_base_checkpoint(
     target_work_dir: str = ".",
 ) -> Tuple[int, str]:
     """
-    Dynamically scans Local, Google Drive, and Hugging Face repositories to select
-    and optionally download the absolute highest base model checkpoint (e.g. step_7700 or newer)
-    without requiring any hardcoded step numbers.
+    Dynamically scans Local TPU/GPU folders, Google Drive, and Hugging Face repositories
+    to select and optionally download the absolute highest base model checkpoint dynamically
+    without requiring any hardcoded step numbers or hardcoded paths.
     """
     highest_step = -1
     best_source = None
@@ -155,10 +162,17 @@ def resolve_highest_base_checkpoint(
 
     if local_dirs is None:
         local_dirs = [
+            "tara_checkpoints_tpu/normal_checkpoint",
+            "tara_checkpoints_tpu/best_milestone",
+            "checkpoints_tpu",
+            "storage/models/checkpoints_tpu",
             "tara_checkpoints/normal_checkpoint",
             "tara_checkpoints/best_milestone",
             "storage/models",
             "storage/models/tara_candidate_v1",
+            "storage/models/promoted_tpu_stage0_pretraining",
+            "storage/models/base",
+            "neural_model_v1",
         ]
 
     # 1. Local Filesystem Scan
@@ -187,6 +201,8 @@ def resolve_highest_base_checkpoint(
     gdrive_base = gdrive_mount or "/content/drive/MyDrive"
     if os.path.exists(gdrive_base):
         g_candidates = [
+            os.path.join(gdrive_base, "tara_checkpoints_tpu/normal_checkpoint"),
+            os.path.join(gdrive_base, "tara_checkpoints_tpu/best_milestone"),
             os.path.join(gdrive_base, "tara_checkpoints/normal_checkpoint"),
             os.path.join(gdrive_base, "tara_checkpoints/best_milestone"),
             os.path.join(gdrive_base, "tara_models"),
@@ -214,7 +230,7 @@ def resolve_highest_base_checkpoint(
             hf_steps = []
             for f in files:
                 m = re.search(r"step_(\d+)", f)
-                if m and ("normal_checkpoint" in f or "best_milestone" in f):
+                if m and ("normal_checkpoint" in f or "best_milestone" in f or "checkpoints" in f):
                     hf_steps.append((int(m.group(1)), f))
             if hf_steps:
                 max_hf_step, max_f = max(hf_steps, key=lambda x: x[0])
@@ -250,19 +266,152 @@ def resolve_highest_base_checkpoint(
     return 0, fallback
 
 
+def verify_sft_checkpoint_strict(
+    checkpoint_dir: str,
+    require_optimizer: bool = True,
+    is_tpu: bool = False,
+) -> Tuple[bool, str]:
+    """
+    Performs rigorous 100% fail-closed verification of an SFT checkpoint prior to resumption:
+    1. Directory existence and COMMITTED verification marker.
+    2. config.json validity, parsability, and essential architectural dimensions.
+    3. tokenizer.json existence and non-zero size.
+    4. Model weights (model.safetensors) existence, non-empty, and safetensors deserialization check.
+    5. Optimizer state existence and integrity (optimizer_state.pt for GPU, optimizer_state.safetensors for TPU).
+    6. sft_checkpoint_state.json existence, valid JSON, step > 0, finite loss.
+    7. Loss health audit (finite, non-NaN, non-infinite).
+    Returns (True, "") if 100% verified, or (False, error_reason) on ANY failure.
+    """
+    if not os.path.isdir(checkpoint_dir):
+        return False, f"Directory does not exist: {checkpoint_dir}"
+
+    committed_path = os.path.join(checkpoint_dir, "COMMITTED")
+    if not os.path.isfile(committed_path):
+        return False, f"Missing atomic COMMITTED marker in {checkpoint_dir}"
+
+    cfg_path = os.path.join(checkpoint_dir, "config.json")
+    if not os.path.isfile(cfg_path):
+        return False, f"Missing config.json in {checkpoint_dir}"
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as cf:
+            cfg = json.load(cf)
+        for req_k in ("vocab_size", "hidden_size", "num_hidden_layers"):
+            if req_k not in cfg or not isinstance(cfg[req_k], int) or cfg[req_k] <= 0:
+                return False, f"config.json invalid or missing '{req_k}' in {checkpoint_dir}"
+    except Exception as e:
+        return False, f"Corrupted config.json: {e}"
+
+    tok_path = os.path.join(checkpoint_dir, "tokenizer.json")
+    if not (os.path.isfile(tok_path) and os.path.getsize(tok_path) > 0):
+        return False, f"Missing or empty tokenizer.json in {checkpoint_dir}"
+
+    sf_path = os.path.join(checkpoint_dir, "model.safetensors")
+    idx_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
+    has_valid_weights = False
+
+    if os.path.isfile(idx_path) and os.path.getsize(idx_path) > 0:
+        try:
+            with open(idx_path, "r", encoding="utf-8") as idxf:
+                idx_data = json.load(idxf)
+            wmap = idx_data.get("weight_map", {})
+            if not wmap:
+                return False, f"Empty weight_map in {idx_path}"
+            unique_shards = sorted(set(wmap.values()))
+            if not unique_shards:
+                return False, f"No shard files specified in {idx_path}"
+            for sf_name in unique_shards:
+                s_path = os.path.join(checkpoint_dir, sf_name)
+                if not (os.path.isfile(s_path) and os.path.getsize(s_path) > 0):
+                    return False, f"Missing or empty sharded safetensors file: {s_path}"
+                if is_tpu:
+                    from safetensors.numpy import load_file
+                    shard_t = load_file(s_path)
+                else:
+                    from safetensors.torch import load_file
+                    shard_t = load_file(s_path, device="cpu")
+                if not shard_t:
+                    return False, f"Empty tensor dictionary in shard {s_path}"
+            has_valid_weights = True
+        except Exception as e:
+            return False, f"Corrupted sharded safetensors index or shards in {checkpoint_dir}: {e}"
+    elif os.path.isfile(sf_path) and os.path.getsize(sf_path) > 0:
+        try:
+            if is_tpu:
+                from safetensors.numpy import load_file
+                st = load_file(sf_path)
+            else:
+                from safetensors.torch import load_file
+                st = load_file(sf_path, device="cpu")
+            if not st:
+                return False, f"Empty model weights dictionary in {sf_path}"
+            has_valid_weights = True
+        except Exception as e:
+            return False, f"Corrupted model.safetensors deserialization failed: {e}"
+
+    if not has_valid_weights:
+        return False, f"Missing valid model weights (neither model.safetensors nor verified sharded index/shards found): {checkpoint_dir}"
+
+    state_path = os.path.join(checkpoint_dir, "sft_checkpoint_state.json")
+    if not os.path.isfile(state_path):
+        return False, f"Missing sft_checkpoint_state.json in {checkpoint_dir}"
+    try:
+        with open(state_path, "r", encoding="utf-8") as sf:
+            sdata = json.load(sf)
+        step = int(sdata.get("step", -1))
+        loss = float(sdata.get("loss", float("nan")))
+        if step <= 0:
+            return False, f"Invalid step {step} in {state_path}"
+        if not math.isfinite(loss) or loss <= 0.0:
+            return False, f"Non-finite or invalid loss {loss} in {state_path}"
+    except Exception as e:
+        return False, f"Corrupted sft_checkpoint_state.json: {e}"
+
+    if require_optimizer:
+        if is_tpu:
+            opt_path = os.path.join(checkpoint_dir, "optimizer_state.safetensors")
+            if not (os.path.isfile(opt_path) and os.path.getsize(opt_path) > 0):
+                return False, f"Missing or empty optimizer_state.safetensors in {checkpoint_dir}"
+            try:
+                from safetensors.numpy import load_file
+                opt_flat = load_file(opt_path)
+                if not opt_flat:
+                    return False, f"Empty optimizer state in {opt_path}"
+            except Exception as e:
+                return False, f"Corrupted optimizer_state.safetensors: {e}"
+        else:
+            opt_path = os.path.join(checkpoint_dir, "optimizer_state.pt")
+            if not (os.path.isfile(opt_path) and os.path.getsize(opt_path) > 0):
+                return False, f"Missing or empty optimizer_state.pt in {checkpoint_dir}"
+            try:
+                import zipfile
+                if zipfile.is_zipfile(opt_path):
+                    with zipfile.ZipFile(opt_path, "r") as zf:
+                        if zf.testzip() is not None:
+                            return False, f"Corrupted zip in {opt_path}"
+                opt_payload = torch.load(opt_path, map_location="cpu")
+                if not isinstance(opt_payload, dict) or not ("optimizer_state_dict" in opt_payload or "optimizer" in opt_payload):
+                    return False, f"optimizer_state.pt missing optimizer_state_dict or optimizer in {checkpoint_dir}"
+            except Exception as e:
+                return False, f"Corrupted optimizer_state.pt: {e}"
+
+    return True, ""
+
+
 def resolve_highest_sft_checkpoint(
     local_output_dir: str,
     gdrive_dir: Optional[str] = None,
     hf_repo: Optional[str] = None,
     hf_token: Optional[str] = None,
+    require_optimizer: bool = True,
 ) -> Tuple[int, Optional[str]]:
     """
     Scans local output directory, Google Drive, and Hugging Face repository
     to automatically identify the highest step SFT checkpoint and select it for resumption.
-    Applies Loss Health Verification:
+    Applies 100% Strict Verification:
+    - Rejects any candidate failing structural or deserialization audit.
     - If a candidate checkpoint has diverged loss (> 1.5x best loss), it is rejected.
     - Audits previous normal checkpoint backups.
-    - If all normal checkpoints are diverged, safely falls back to best_sft_milestone.
+    - If all normal checkpoints are diverged, safely falls back to verified best_sft_milestone.
     """
     candidates: List[Tuple[int, float, str]] = []
     ref_best_loss = float("inf")
@@ -274,6 +423,12 @@ def resolve_highest_sft_checkpoint(
         nonlocal ref_best_loss, bm_source, bm_step
         if not os.path.isdir(candidate_dir):
             return
+
+        # 100% Strict Fail-Closed Verification
+        ok, reason = verify_sft_checkpoint_strict(candidate_dir, require_optimizer=require_optimizer, is_tpu=False)
+        if not ok:
+            return
+
         s, l, bl = extract_checkpoint_loss_health(candidate_dir)
         is_bm = "best_sft_milestone" in candidate_dir or "best_milestone" in candidate_dir
         if math.isfinite(l) and l > 0.0:
@@ -356,23 +511,32 @@ def resolve_highest_sft_checkpoint(
     return highest_step, best_source
 
 
-def discover_sft_shards(data_dir: str) -> Dict[str, List[str]]:
-    """Discovers training shards mapped across the 14 canonical domains."""
+def discover_sft_shards(data_dir: str, include_test_splits: bool = False) -> Dict[str, List[str]]:
+    """Discovers training shards mapped across the 14 canonical domains, filtering benchmark splits."""
     domain_files: Dict[str, List[str]] = {d: [] for d in CANONICAL_DOMAINS}
     valid_exts = (
         ".jsonl", ".json", ".parquet", ".csv", ".tsv", ".txt",
         ".jsonl.gz", ".json.gz", ".csv.gz", ".tsv.gz", ".txt.gz",
         ".jsonl.bz2", ".json.bz2", ".csv.bz2", ".tsv.bz2", ".txt.bz2",
-        ".zip", ".tar.gz", ".tgz",
+        ".zip", ".tar.gz", ".tgz", ".tar", ".tar.bz2",
     )
 
     if not os.path.exists(data_dir):
         return domain_files
 
     for root, _, files in os.walk(data_dir):
+        has_train_shards = any(f.lower().startswith("train") for f in files)
         for f in files:
             if any(f.endswith(ext) for ext in valid_exts):
                 full_path = os.path.join(root, f)
+                # Exclude possible_answer companion shards (dynamically linked during question processing)
+                if "possible_answer" in full_path.replace("\\", "/"):
+                    continue
+                # Exclude test/validation benchmark splits only if training splits exist in the same folder
+                if not include_test_splits and has_train_shards:
+                    f_low = f.lower()
+                    if f_low.startswith(("test-", "test.", "test_", "val-", "val.", "val_", "dev-", "dev.", "dev_", "validation-", "validation.")):
+                        continue
                 rel_parts = os.path.relpath(full_path, data_dir).split(os.sep)
                 assigned_domain = "sft"
                 for p in rel_parts:
@@ -810,26 +974,34 @@ def save_sft_checkpoint(
     gdrive_backup_dir: Optional[str] = None,
     hf_repo: Optional[str] = None,
     hf_token: Optional[str] = None,
+    ledger_path: Optional[str] = None,
+    max_shard_mb: int = 480,
 ):
-    """Atomically commits full SFT checkpoint artifacts and metadata."""
+    """Atomically commits full SFT checkpoint artifacts and metadata with part-wise sharding and compact optimizer."""
     os.makedirs(output_dir, exist_ok=True)
     tmp_dir = f"{output_dir}.tmp.{os.getpid()}"
     os.makedirs(tmp_dir, exist_ok=True)
 
     try:
-        from safetensors.torch import save_file
-
-        state_dict = model.state_dict()
-        clean_state = {k: v.clone().contiguous().to("cpu") for k, v in state_dict.items() if not k.startswith("module.")}
-        save_file(clean_state, os.path.join(tmp_dir, "model.safetensors"))
-    except ImportError:
-        torch.save(model.state_dict(), os.path.join(tmp_dir, "pytorch_model.bin"))
+        raw_model = getattr(model, "module", model)
+        clean_state = {k: v.clone().contiguous().to("cpu") for k, v in raw_model.state_dict().items() if not k.startswith("module.")}
+        max_shard_bytes = resolve_max_shard_size_bytes(max_shard_mb)
+        save_safetensors_sharded(clean_state, tmp_dir, max_shard_size_bytes=max_shard_bytes, prefix="model")
+    except Exception as e:
+        print(f"[Checkpoint Notice] Sharded safetensors save failed: {e}. Falling back to pytorch_model.bin.", flush=True)
+        raw_model = getattr(model, "module", model)
+        torch.save(raw_model.state_dict(), os.path.join(tmp_dir, "pytorch_model.bin"))
 
     with open(os.path.join(tmp_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
 
     if os.path.exists(tokenizer_path):
         shutil.copy2(tokenizer_path, os.path.join(tmp_dir, "tokenizer.json"))
+        tok_dir = os.path.dirname(os.path.abspath(tokenizer_path))
+        for aux_name in ("tokenizer_config.json", "special_tokens_map.json"):
+            aux_src = os.path.join(tok_dir, aux_name)
+            if os.path.isfile(aux_src):
+                shutil.copy2(aux_src, os.path.join(tmp_dir, aux_name))
 
     meta = {
         "step": step,
@@ -843,15 +1015,56 @@ def save_sft_checkpoint(
     with open(os.path.join(tmp_dir, "sft_checkpoint_state.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
+    stage_meta = {
+        "step": step,
+        "loss": float(loss),
+        "best_loss": float(best_loss),
+        "status": "BEST_MILESTONE" if is_best else "NORMAL_CHECKPOINT",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "task": "supervised_fine_tuning",
+    }
+    with open(os.path.join(tmp_dir, "STAGE_METADATA.json"), "w", encoding="utf-8") as f:
+        json.dump(stage_meta, f, indent=2)
+
+    if ledger_path and os.path.exists(ledger_path):
+        shutil.copy2(ledger_path, os.path.join(tmp_dir, "sft_shard_ledger.json"))
+
+    # Compact optimizer state matching pretraining
+    raw_opt_sd = optimizer.state_dict()
+    cpu_opt_state = {}
+    for k, v in raw_opt_sd.items():
+        if k == "state":
+            cpu_opt_state[k] = {}
+            for pid, pdata in v.items():
+                cpu_opt_state[k][pid] = {
+                    sk: (sv if sv.device.type == "cpu" else sv.cpu()) if isinstance(sv, torch.Tensor) else sv
+                    for sk, sv in pdata.items()
+                }
+        else:
+            cpu_opt_state[k] = v
+
+    is_8bit_opt = ("8bit" in optimizer.__class__.__name__.lower() or hasattr(optimizer, "is_paged"))
+    if not is_8bit_opt and "state" in cpu_opt_state:
+        try:
+            from tpu_config import quantize_optimizer_state_to_bnb8bit
+            cpu_opt_state = quantize_optimizer_state_to_bnb8bit(cpu_opt_state)
+        except Exception:
+            for p_state in cpu_opt_state["state"].values():
+                if isinstance(p_state, dict):
+                    for sk in ("exp_avg", "exp_avg_sq"):
+                        if sk in p_state and isinstance(p_state[sk], torch.Tensor) and p_state[sk].dtype in (torch.float32, torch.float64):
+                            p_state[sk] = p_state[sk].half()
+
     torch.save(
         {
             "step": step,
-            "optimizer_state_dict": optimizer.state_dict(),
+            "optimizer_state_dict": cpu_opt_state,
             "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
             "loss": loss,
             "best_loss": best_loss,
         },
         os.path.join(tmp_dir, "optimizer_state.pt"),
+        _use_new_zipfile_serialization=True,
     )
 
     with open(os.path.join(tmp_dir, "COMMITTED"), "w", encoding="utf-8") as f:
@@ -874,6 +1087,92 @@ def save_sft_checkpoint(
         upload_sft_checkpoint_to_hf(output_dir, hf_repo, hf_token, step, is_best=is_best)
 
 
+def promote_sft_checkpoint(
+    source_checkpoint_dir: str,
+    promoted_dir: str,
+    stage_id: str = "sft_stage1",
+    hf_repo: Optional[str] = None,
+    hf_token: Optional[str] = None,
+    step: int = 0,
+) -> str:
+    """
+    Promotes the verified SFT checkpoint into a clean inference model ready for native Rust serving:
+    - Atomically creates clean promoted_dir.
+    - Copies: model.safetensors, config.json, tokenizer.json, STAGE_METADATA.json, PROMOTION_METADATA.json, COMMITTED.
+    - Preserves world_model.safetensors if present.
+    - Excludes bulky training optimizer state.
+    - Synchronizes promoted model to Hugging Face under 'promoted_sft/'.
+    """
+    os.makedirs(promoted_dir, exist_ok=True)
+    tmp_promo = f"{promoted_dir}.tmp.{os.getpid()}_{int(time.time())}"
+    os.makedirs(tmp_promo, exist_ok=True)
+
+    artifacts = [
+        "model.safetensors",
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "STAGE_METADATA.json",
+        "world_model.safetensors",
+    ]
+    import glob
+    for sf in glob.glob(os.path.join(source_checkpoint_dir, "*.safetensors*")):
+        bname = os.path.basename(sf)
+        if bname not in artifacts and "optimizer" not in bname.lower():
+            artifacts.append(bname)
+
+    for art in artifacts:
+        src = os.path.join(source_checkpoint_dir, art)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(tmp_promo, art))
+
+    promo_meta = {
+        "promoted_step": step,
+        "source_checkpoint": source_checkpoint_dir,
+        "stage": stage_id,
+        "task": "supervised_fine_tuning",
+        "promoted_utc": datetime.now(timezone.utc).isoformat(),
+        "status": "PROMOTED_FOR_INFERENCE",
+    }
+    with open(os.path.join(tmp_promo, "PROMOTION_METADATA.json"), "w", encoding="utf-8") as f:
+        json.dump(promo_meta, f, indent=2)
+
+    with open(os.path.join(tmp_promo, "COMMITTED"), "w", encoding="utf-8") as f:
+        f.write(f"PROMOTED_SFT_STEP_{step:08d}\n")
+
+    for f_name in os.listdir(tmp_promo):
+        s_file = os.path.join(tmp_promo, f_name)
+        d_file = os.path.join(promoted_dir, f_name)
+        if os.path.exists(d_file):
+            os.remove(d_file)
+        shutil.move(s_file, d_file)
+    shutil.rmtree(tmp_promo, ignore_errors=True)
+
+    print(f"\n{'='*70}", flush=True)
+    print(f"  >>> SFT MODEL PROMOTION COMPLETE (Step {step}) <<<", flush=True)
+    print(f"  Promoted Deployment Model: {promoted_dir}", flush=True)
+    print(f"{'='*70}\n", flush=True)
+
+    if hf_repo and hf_token:
+        try:
+            from huggingface_hub import HfApi
+            api = HfApi(token=hf_token)
+            print(f"[HF Promotion] Uploading promoted SFT model to {hf_repo}:promoted_sft...", flush=True)
+            api.upload_folder(
+                folder_path=promoted_dir,
+                repo_id=hf_repo,
+                repo_type="model",
+                path_in_repo="promoted_sft",
+                token=hf_token,
+            )
+            print(f"[HF Promotion Complete] Promoted model synchronized to {hf_repo}:promoted_sft", flush=True)
+        except Exception as e:
+            print(f"[HF Promotion Warning] Could not upload promoted model to HF: {e}", flush=True)
+
+    return promoted_dir
+
+
 def main():
     parser = argparse.ArgumentParser(description="TARA Autonomous Supervised Fine-Tuning (SFT) Runner")
     env = detect_cloud_environment()
@@ -884,20 +1183,25 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4, help="Micro-batch size per optimization step")
     parser.add_argument("--grad-accum", type=int, default=8, help="Gradient accumulation steps")
     parser.add_argument("--lr", type=float, default=2e-5, help="Learning rate for SFT adapter/full updates")
-    parser.add_argument("--max-steps", type=int, default=1000, help="Total SFT training steps")
+    parser.add_argument("--max-steps", type=int, default=15000, help="Total SFT training steps (default: 15000)")
     parser.add_argument("--max-seq-len", type=int, default=1024, help="Maximum sequence context length")
+    parser.add_argument("--max-shard-mb", type=int, default=int(os.environ.get("SFT_MAX_SHARD_MB", "480")), help="Max megabytes per model safetensors shard (default: 480)")
     parser.add_argument("--checkpoint-interval", type=int, default=100, help="Checkpoint frequency in steps")
     parser.add_argument("--probe-interval", type=int, default=50, help="Live generation probe frequency")
     parser.add_argument("--benchmark-interval", type=int, default=50, help="Benchmark evaluation frequency in steps (default: 50)")
     parser.add_argument("--benchmark-file", type=str, default=None, help="Optional external JSONL file containing custom benchmark evaluation probes")
     parser.add_argument("--domain-weights", type=str, default="", help="Domain weight specifications")
-    parser.add_argument("--bin-cache-dir", type=str, default=None, help="Directory containing pre-tokenized .bin cache files")
     parser.add_argument("--gradient-checkpointing", action="store_true", default=True, help="Enable activation gradient checkpointing (default: True)")
     parser.add_argument("--no-gradient-checkpointing", dest="gradient_checkpointing", action="store_false", help="Disable activation gradient checkpointing")
     parser.add_argument("--optimizer", type=str, default="auto", choices=["auto", "adamw", "adamw8bit"], help="Optimizer choice ('auto' selects 8-bit AdamW on <=16.5GB VRAM)")
     parser.add_argument("--hf-repo", type=str, default=os.environ.get("HF_REPO", "manjukp6/tara"), help="Hugging Face repo for checkpoint upload/resume")
+    parser.add_argument("--hf-dataset-repo", type=str, default=os.environ.get("HF_DATASET_REPO", "manjukp6/tara_sft_v1"), help="Hugging Face dataset repo for JIT streaming")
     parser.add_argument("--hf-token", type=str, default=os.environ.get("HF_TOKEN", None), help="Hugging Face API token")
+    parser.add_argument("--include-test-splits", action="store_true", default=False, help="Include test/val benchmark splits in training (default: False to prevent benchmark contamination)")
     parser.add_argument("--resume", action="store_true", default=False, help="Resume training from latest checkpoint")
+    parser.add_argument("--promoted-dir", type=str, default=os.environ.get("SFT_PROMOTED_DIR", "storage/models/tara_promoted_sft_v1"), help="Directory for promoted clean deployment model")
+    parser.add_argument("--promote-interval", type=int, default=int(os.environ.get("SFT_PROMOTE_INTERVAL", 0)), help="Steps between periodic model promotion (0 to promote only upon stage completion)")
+    parser.add_argument("--continue-sft", action="store_true", default=False, help="Allow continuing SFT training dynamically beyond stage target")
     args = parser.parse_args()
 
     print("=" * 80, flush=True)
@@ -905,8 +1209,8 @@ def main():
     print("=" * 80, flush=True)
     print(f"  Base Model Dir : {args.model_dir}", flush=True)
     print(f"  Data Directory : {args.data_dir}", flush=True)
-    if args.bin_cache_dir:
-        print(f"  Bin Cache Dir  : {args.bin_cache_dir}", flush=True)
+    if args.hf_dataset_repo:
+        print(f"  HF Dataset Repo: {args.hf_dataset_repo}", flush=True)
     print(f"  Output Dir     : {args.output_dir}", flush=True)
     if args.hf_repo:
         print(f"  HF Repository  : {args.hf_repo}", flush=True)
@@ -926,45 +1230,130 @@ def main():
     # Colab GDrive persistence setup
     gdrive_dir = mount_gdrive_if_colab() if env["gdrive_supported"] else None
 
-    # Load Model Configuration
-    config_file = os.path.join(args.model_dir, "config.json")
-    if not os.path.exists(config_file):
-        raise FileNotFoundError(f"Model config not found at {config_file}")
+    # Check resume folders first for highest SFT checkpoint
+    start_step = 0
+    skip_samples = 0
+    best_loss = float("inf")
+    resume_source = None
+
+    if args.resume:
+        resume_step, resume_dir = resolve_highest_sft_checkpoint(
+            local_output_dir=args.output_dir,
+            gdrive_dir=gdrive_dir,
+            hf_repo=args.hf_repo,
+            hf_token=args.hf_token,
+            require_optimizer=True,
+        )
+        if resume_step > 0 and resume_dir and os.path.exists(resume_dir):
+            start_step = resume_step
+            resume_source = resume_dir
+            print(f"[Checkpoint Priority] Verified SFT resume checkpoint found at Step {start_step} ({resume_source}). Resuming from SFT checkpoint (pretraining folders bypassed).", flush=True)
+        else:
+            raise RuntimeError(
+                f"[STRICT SFT RESUME AUDIT FAILED] Resumption was explicitly requested (--resume), "
+                f"but zero valid checkpoints passed 100% strict verification (including optimizer state, weights, and metadata) "
+                f"in '{args.output_dir}' or remote backups. Refusing to cold-start or bypass resume. Training stopped."
+            )
+
+    # Determine Model Config and Tokenizer path
+    if resume_source and os.path.exists(os.path.join(resume_source, "config.json")):
+        config_dir = resume_source
+    elif os.path.exists(os.path.join(args.output_dir, "config.json")):
+        config_dir = args.output_dir
+    elif os.path.exists(os.path.join(args.model_dir, "config.json")):
+        config_dir = args.model_dir
+    else:
+        # Only when starting training fresh (no resume checkpoint), check pretraining folders
+        print("[Checkpoint Priority] Fresh training start: dynamically scanning pretraining folders for highest/best base checkpoint...", flush=True)
+        _, resolved_dir = resolve_highest_base_checkpoint(
+            hf_repo=args.hf_repo or "manjukp6/tara",
+            hf_token=args.hf_token,
+            target_work_dir=os.path.dirname(os.path.abspath(args.output_dir)),
+        )
+        if os.path.exists(os.path.join(resolved_dir, "config.json")):
+            args.model_dir = resolved_dir
+            config_dir = args.model_dir
+            print(f"[Model Init] Resolved base pretraining checkpoint: {args.model_dir}", flush=True)
+        else:
+            raise FileNotFoundError(f"Model config not found at {os.path.join(args.model_dir, 'config.json')}")
+
+    config_file = os.path.join(config_dir, "config.json")
     with open(config_file, "r", encoding="utf-8") as f:
         config = json.load(f)
 
     # Load Tokenizer
-    tok_file = os.path.join(args.model_dir, "tokenizer.json")
+    tok_file = os.path.join(config_dir, "tokenizer.json")
+    if not os.path.exists(tok_file):
+        tok_file = os.path.join(args.model_dir, "tokenizer.json")
+    if not os.path.exists(tok_file):
+        raise FileNotFoundError(f"tokenizer.json not found at {tok_file}")
     tokenizer = TaraNativeTokenizer.from_file(tok_file)
     print(f"[Tokenizer] Loaded TARA Tokenizer ({len(tokenizer.token_to_id):,} tokens)", flush=True)
 
     # Instantiate Model
-    print(f"[Model] Loading base weights into TaraForCausalLM (gradient_checkpointing={args.gradient_checkpointing})...", flush=True)
+    print(f"[Model] Instantiating TaraForCausalLM (gradient_checkpointing={args.gradient_checkpointing})...", flush=True)
     model = TaraForCausalLM(config, gradient_checkpointing=args.gradient_checkpointing).to(device)
 
-    safetensors_path = os.path.join(args.model_dir, "model.safetensors")
-    index_path = os.path.join(args.model_dir, "model.safetensors.index.json")
-
-    try:
-        from safetensors.torch import load_file
-
-        if os.path.exists(safetensors_path):
-            state = load_file(safetensors_path, device="cpu")
-            model.load_state_dict(state, strict=False)
-        elif os.path.exists(index_path):
-            with open(index_path, "r", encoding="utf-8") as f:
-                index_data = json.load(f)
-            weight_map = index_data.get("weight_map", {})
-            unique_shards = set(weight_map.values())
-            merged_state = {}
-            for sh in unique_shards:
-                sh_path = os.path.join(args.model_dir, sh)
-                if os.path.exists(sh_path):
+    # Load Weights: from SFT resume checkpoint if resuming, else from pretraining checkpoint
+    from safetensors.torch import load_file
+    if resume_source:
+        index_path = os.path.join(resume_source, "model.safetensors.index.json")
+        safetensors_path = os.path.join(resume_source, "model.safetensors")
+        print(f"[Model] Loading model weights from SFT resume checkpoint: {resume_source}", flush=True)
+        try:
+            if os.path.isfile(index_path):
+                with open(index_path, "r", encoding="utf-8") as idxf:
+                    idx_data = json.load(idxf)
+                weight_map = idx_data.get("weight_map", {})
+                unique_shards = sorted(set(weight_map.values()))
+                merged_state = {}
+                for sh in unique_shards:
+                    sh_path = os.path.join(resume_source, sh)
+                    if not os.path.isfile(sh_path):
+                        raise RuntimeError(f"Missing shard '{sh}' referenced by index.json in {resume_source}")
                     merged_state.update(load_file(sh_path, device="cpu"))
-            model.load_state_dict(merged_state, strict=False)
-        print("[Model] Base weights initialized cleanly!", flush=True)
-    except Exception as e:
-        print(f"[Model Notice] Loading weights via fallback mechanism: {e}", flush=True)
+                model.load_state_dict(merged_state, strict=False)
+            elif os.path.isfile(safetensors_path):
+                state = load_file(safetensors_path, device="cpu")
+                model.load_state_dict(state, strict=False)
+            else:
+                raise RuntimeError(f"No readable weights in {resume_source}")
+            print("[Model] SFT resume weights restored successfully!", flush=True)
+        except Exception as me:
+            raise RuntimeError(f"[STRICT SFT RESUME AUDIT FAILED] Could not load safetensors from {resume_source}: {me}. Refusing to cold-start. Training stopped.")
+
+        state_file = os.path.join(resume_source, "sft_checkpoint_state.json")
+        if os.path.exists(state_file):
+            try:
+                with open(state_file, "r", encoding="utf-8") as f:
+                    saved_meta = json.load(f)
+                start_step = saved_meta.get("step", start_step)
+                best_loss = saved_meta.get("best_loss", float("inf"))
+                skip_samples = saved_meta.get("consumed_samples", start_step * args.grad_accum)
+            except Exception:
+                pass
+    else:
+        print(f"[Model] Fresh training start: loading base weights from pretraining checkpoint: {args.model_dir}", flush=True)
+        safetensors_path = os.path.join(args.model_dir, "model.safetensors")
+        index_path = os.path.join(args.model_dir, "model.safetensors.index.json")
+        try:
+            if os.path.exists(safetensors_path):
+                state = load_file(safetensors_path, device="cpu")
+                model.load_state_dict(state, strict=False)
+            elif os.path.exists(index_path):
+                with open(index_path, "r", encoding="utf-8") as f:
+                    index_data = json.load(f)
+                weight_map = index_data.get("weight_map", {})
+                unique_shards = set(weight_map.values())
+                merged_state = {}
+                for sh in unique_shards:
+                    sh_path = os.path.join(args.model_dir, sh)
+                    if os.path.exists(sh_path):
+                        merged_state.update(load_file(sh_path, device="cpu"))
+                model.load_state_dict(merged_state, strict=False)
+            print("[Model] Base weights initialized cleanly!", flush=True)
+        except Exception as e:
+            print(f"[Model Notice] Loading weights via fallback mechanism: {e}", flush=True)
 
     # VRAM Inspection & Optimizer Configuration
     total_vram_gb = 0.0
@@ -1017,75 +1406,93 @@ def main():
     except Exception:
         scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
-    # State tracking & Resumption check across Local, GDrive, and Hugging Face
-    start_step = 0
-    skip_samples = 0
-    best_loss = float("inf")
     best_dir = os.path.join(args.output_dir, "best_sft_milestone")
 
-    if args.resume:
-        highest_step, best_source = resolve_highest_sft_checkpoint(
-            local_output_dir=args.output_dir,
-            gdrive_dir=gdrive_dir,
-            hf_repo=args.hf_repo,
-            hf_token=args.hf_token,
-        )
-        if highest_step > 0 and best_source and os.path.exists(best_source):
-            safetensors_src = os.path.join(best_source, "model.safetensors")
-            if os.path.exists(safetensors_src):
-                try:
-                    from safetensors.torch import load_file
+    # Restore optimizer state if resuming from SFT checkpoint
+    if resume_source:
+        opt_state_file = os.path.join(resume_source, "optimizer_state.pt")
+        if not (os.path.isfile(opt_state_file) and os.path.getsize(opt_state_file) > 0):
+            raise RuntimeError(f"[STRICT SFT RESUME AUDIT FAILED] Missing or empty optimizer state file in {resume_source}. Refusing to cold-start. Training stopped.")
+        try:
+            opt_payload = torch.load(opt_state_file, map_location="cpu")
+            raw_opt_sd = opt_payload.get("optimizer_state_dict") or opt_payload.get("optimizer", opt_payload)
+            is_8bit_opt = ("8bit" in optimizer.__class__.__name__.lower() or hasattr(optimizer, "is_paged"))
+            if is_8bit_opt and "state" in raw_opt_sd:
+                for p_state in raw_opt_sd["state"].values():
+                    if isinstance(p_state, dict):
+                        if "__bnb_optimizer_quant_state__" in p_state:
+                            pass
+                        elif "exp_avg" in p_state or "exp_avg_sq" in p_state:
+                            p_state.pop("exp_avg", None)
+                            p_state.pop("exp_avg_sq", None)
+            elif not is_8bit_opt and "state" in raw_opt_sd:
+                for p_state in raw_opt_sd["state"].values():
+                    if isinstance(p_state, dict) and "__bnb_optimizer_quant_state__" in p_state:
+                        bnb = p_state.pop("__bnb_optimizer_quant_state__")
+                        s1 = bnb.get("state1")
+                        s2 = bnb.get("state2")
+                        if s1 is not None:
+                            if "qmap1" in bnb and "absmax1" in bnb:
+                                qm1, abs1 = bnb["qmap1"], bnb["absmax1"]
+                                bsz1 = s1.numel() // max(1, abs1.numel())
+                                p_state["exp_avg"] = (qm1[s1.long()].view(-1, bsz1) * abs1.view(-1, 1)).view(s1.shape)
+                            else:
+                                p_state["exp_avg"] = s1.float() if hasattr(s1, "float") else s1
+                        if s2 is not None:
+                            if "qmap2" in bnb and "absmax2" in bnb:
+                                qm2, abs2 = bnb["qmap2"], bnb["absmax2"]
+                                bsz2 = s2.numel() // max(1, abs2.numel())
+                                p_state["exp_avg_sq"] = (qm2[s2.long()].view(-1, bsz2) * abs2.view(-1, 1)).view(s2.shape)
+                            else:
+                                p_state["exp_avg_sq"] = s2.float() if hasattr(s2, "float") else s2
+                    if isinstance(p_state, dict):
+                        for sk in ("exp_avg", "exp_avg_sq"):
+                            if sk in p_state and isinstance(p_state[sk], torch.Tensor) and p_state[sk].dtype in (torch.float16, torch.bfloat16):
+                                p_state[sk] = p_state[sk].float()
 
-                    model.load_state_dict(load_file(safetensors_src, device="cpu"), strict=False)
-                    print(f"[Resume] Restored model weights from {safetensors_src}", flush=True)
-                except Exception as me:
-                    print(f"[Resume Warning] Could not load safetensors: {me}", flush=True)
-
-            state_file = os.path.join(best_source, "sft_checkpoint_state.json")
-            if os.path.exists(state_file):
-                try:
-                    with open(state_file, "r", encoding="utf-8") as f:
-                        saved_meta = json.load(f)
-                    start_step = saved_meta.get("step", 0)
-                    best_loss = saved_meta.get("best_loss", float("inf"))
-                    skip_samples = saved_meta.get("consumed_samples", start_step * args.grad_accum)
-                except Exception:
-                    pass
-
-            opt_state_file = os.path.join(best_source, "optimizer_state.pt")
-            if os.path.exists(opt_state_file):
-                try:
-                    opt_payload = torch.load(opt_state_file, map_location=device)
-                    optimizer.load_state_dict(opt_payload["optimizer_state_dict"])
-                    if opt_payload.get("scaler_state_dict") and scaler.is_enabled():
-                        scaler.load_state_dict(opt_payload["scaler_state_dict"])
-                except Exception as re:
-                    print(f"[Resume Warning] Could not restore optimizer state ({re}). Starting clean.", flush=True)
-
-            print(f"[Resume] Successfully resumed SFT from Step {start_step} (Best Loss: {best_loss:.4f}) from {best_source}", flush=True)
-            if skip_samples > 0:
-                print(f"[Resume] Fast-forwarding dataset past {skip_samples:,} already trained samples (Zero-Repeat Guarantee)", flush=True)
+            optimizer.load_state_dict(raw_opt_sd)
+            target_device = next(model.parameters()).device if hasattr(model, "parameters") else "cpu"
+            for state in optimizer.state.values():
+                for sk, sv in state.items():
+                    if isinstance(sv, torch.Tensor):
+                        state[sk] = sv.to(target_device)
+            if opt_payload.get("scaler_state_dict") and scaler.is_enabled():
+                scaler.load_state_dict(opt_payload["scaler_state_dict"])
+            print("[Optimizer] 100% warm resumed from saved state.", flush=True)
+        except Exception as re:
+            raise RuntimeError(f"[STRICT SFT RESUME AUDIT FAILED] Could not restore optimizer state from {opt_state_file}: {re}. Refusing to cold-start. Training stopped.")
+        print(f"[Resume] Successfully resumed SFT from Step {start_step} (Best Loss: {best_loss:.4f}) from {resume_source}", flush=True)
+        if skip_samples > 0:
+            print(f"[Resume] Fast-forwarding dataset past {skip_samples:,} already trained samples (Zero-Repeat Guarantee)", flush=True)
 
     # Setup Ledger and Dataset (Instantiated with skip_samples for exact zero-repeat continuation)
     ledger_path = os.path.join(args.output_dir, "sft_shard_ledger.json")
     ledger = SftShardLedger(ledger_path)
 
-    # Fast Binary Cache vs Streaming JIT MultiDomain Dataset
-    if args.bin_cache_dir and os.path.exists(os.path.join(args.bin_cache_dir, "sft_pretokenization_manifest.json")):
-        print(f"[Dataset] Fast zero-latency Binary Cache active from {args.bin_cache_dir}", flush=True)
-        dataset = BinaryCacheSftDataset(cache_dir=args.bin_cache_dir, ledger=ledger, skip_samples=skip_samples)
+    # Setup Ledger and Multi-Domain JIT Dataset
+    domain_weights = parse_domain_weights(args.domain_weights)
+    shards_map = discover_sft_shards(args.data_dir, include_test_splits=args.include_test_splits)
+    total_local_shards = sum(len(v) for v in shards_map.values())
+
+    if total_local_shards == 0 and args.hf_dataset_repo:
+        print(f"[Dataset] No local shards in {args.data_dir}. Initializing JIT Streaming directly from {args.hf_dataset_repo}...", flush=True)
+        shards_map = list_hf_sft_shards(args.hf_dataset_repo, hf_token=args.hf_token, include_test_splits=args.include_test_splits)
+        total_remote_shards = sum(len(v) for v in shards_map.values())
+        print(f"[Dataset] Remote HF Shards Discovered: {total_remote_shards} shards across 14 canonical domains", flush=True)
     else:
-        print(f"[Dataset] Multi-Domain JIT Streaming active from {args.data_dir}", flush=True)
-        shards_map = discover_sft_shards(args.data_dir)
-        domain_weights = parse_domain_weights(args.domain_weights)
-        dataset = MultiDomainSftDataset(
-            tokenizer=tokenizer,
-            data_files=shards_map,
-            ledger=ledger,
-            domain_weights=domain_weights,
-            max_seq_len=args.max_seq_len,
-            skip_samples=skip_samples,
-        )
+        print(f"[Dataset] Multi-Domain JIT Streaming active from {args.data_dir} ({total_local_shards} shards)", flush=True)
+
+    dataset = MultiDomainSftDataset(
+        tokenizer=tokenizer,
+        data_files=shards_map,
+        ledger=ledger,
+        domain_weights=domain_weights,
+        max_seq_len=args.max_seq_len,
+        skip_samples=skip_samples,
+        hf_dataset_repo=args.hf_dataset_repo,
+        hf_token=args.hf_token,
+        shard_cache_dir=os.path.join(args.output_dir, "shard_cache"),
+    )
 
     model.train()
     step = start_step
@@ -1095,133 +1502,156 @@ def main():
     ema_loss = None
     ema_alpha = 0.05
     t_start = time.time()
+    epoch = 0
 
     print("[Training] Entering SFT optimization loop...", flush=True)
 
-    for sample in dataset:
-        if step >= args.max_steps:
-            break
+    while step < args.max_steps:
+        epoch += 1
+        if epoch > 1:
+            print(f"[Epoch {epoch}] Iterating active shards at step {step}/{args.max_steps}...", flush=True)
+            ledger.reset_epoch_completed_shards()
+        for sample in dataset:
+            if step >= args.max_steps:
+                break
 
-        input_ids = sample.input_ids.unsqueeze(0).to(device)
-        labels = sample.labels.unsqueeze(0).to(device)
+            input_ids = sample.input_ids.unsqueeze(0).to(device)
+            labels = sample.labels.unsqueeze(0).to(device)
 
-        valid_targets = (labels[..., 1:] != -100).sum().item()
-        if valid_targets == 0:
-            continue
+            valid_targets = (labels[..., 1:] != -100).sum().item()
+            if valid_targets == 0:
+                continue
 
-        autocast_ctx = torch.amp.autocast("cuda", enabled=use_amp) if hasattr(torch, "amp") and hasattr(torch.amp, "autocast") else torch.cuda.amp.autocast(enabled=use_amp)
-        with autocast_ctx:
-            # Memory-Efficient Chunked Cross-Entropy Loss via native TaraForCausalLM
-            # Computes loss in 1024-token chunks without materializing the massive full vocab logits tensor.
-            out = model(input_ids=input_ids, labels=labels)
-            loss = out.ce_loss if getattr(out, "ce_loss", None) is not None else out.loss
+            autocast_ctx = torch.amp.autocast("cuda", enabled=use_amp) if hasattr(torch, "amp") and hasattr(torch.amp, "autocast") else torch.cuda.amp.autocast(enabled=use_amp)
+            with autocast_ctx:
+                # Memory-Efficient Chunked Cross-Entropy Loss via native TaraForCausalLM
+                # Computes loss in 1024-token chunks without materializing the massive full vocab logits tensor.
+                out = model(input_ids=input_ids, labels=labels)
+                loss = out.ce_loss if getattr(out, "ce_loss", None) is not None else out.loss
 
-        if torch.isnan(loss) or torch.isinf(loss):
-            print(f"[Safety Guard] NaN/Inf loss encountered. Skipping micro-step.", flush=True)
-            continue
+            if torch.isnan(loss) or torch.isinf(loss):
+                print(f"[Safety Guard] NaN/Inf loss encountered. Skipping micro-step.", flush=True)
+                continue
 
-        if ema_loss is not None and step > 10 and loss.item() > 4.0 * ema_loss:
-            print(f"[Safety Guard] Loss spike detected ({loss.item():.4f} vs EMA {ema_loss:.4f}). Skipping micro-step.", flush=True)
-            continue
+            if ema_loss is not None and step > 10 and loss.item() > 4.0 * ema_loss:
+                print(f"[Safety Guard] Loss spike detected ({loss.item():.4f} vs EMA {ema_loss:.4f}). Skipping micro-step.", flush=True)
+                continue
 
-        loss_scaled = loss / args.grad_accum
-        scaler.scale(loss_scaled).backward()
+            loss_scaled = loss / args.grad_accum
+            scaler.scale(loss_scaled).backward()
 
-        accum_loss += loss.item()
-        accum_tokens += valid_targets
-        micro_step += 1
+            accum_loss += loss.item()
+            accum_tokens += valid_targets
+            micro_step += 1
 
-        if micro_step % args.grad_accum == 0:
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad(set_to_none=True)
+            if micro_step % args.grad_accum == 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
 
-            step += 1
-            cur_loss = accum_loss / args.grad_accum
-            if ema_loss is None:
-                ema_loss = cur_loss
-            else:
-                ema_loss = (1.0 - ema_alpha) * ema_loss + ema_alpha * cur_loss
+                step += 1
+                cur_loss = accum_loss / args.grad_accum
+                if ema_loss is None:
+                    ema_loss = cur_loss
+                else:
+                    ema_loss = (1.0 - ema_alpha) * ema_loss + ema_alpha * cur_loss
 
-            ppl = math.exp(min(cur_loss, 20.0))
-            step_dur = max(time.time() - t_start, 1e-4)
-            tok_speed = accum_tokens / step_dur
-            t_start = time.time()
+                ppl = math.exp(min(cur_loss, 20.0))
+                step_dur = max(time.time() - t_start, 1e-4)
+                tok_speed = accum_tokens / step_dur
+                t_start = time.time()
 
-            print(
-                f"[SFT | Step {step:04d}/{args.max_steps}] "
-                f"Domain: [{sample.domain}] "
-                f"Loss: {cur_loss:.4f} | "
-                f"PPL: {ppl:.2f} | "
-                f"Speed: {tok_speed:.0f} tok/s | "
-                f"Targets: {accum_tokens} | "
-                f"Shard: {sample.shard}",
-                flush=True,
-            )
-
-            accum_loss = 0.0
-            accum_tokens = 0
-
-            # Best Milestone Tracking
-            if cur_loss < best_loss and (best_loss - cur_loss >= 0.005 or step >= args.max_steps):
-                best_loss = cur_loss
-                print(f"[Milestone] >>> Committing Best SFT Checkpoint: {best_loss:.4f} <<<", flush=True)
-                save_sft_checkpoint(
-                    model=model,
-                    optimizer=optimizer,
-                    scaler=scaler,
-                    config=config,
-                    tokenizer_path=tok_file,
-                    output_dir=best_dir,
-                    step=step,
-                    loss=cur_loss,
-                    best_loss=best_loss,
-                    consumed_samples=step * args.grad_accum,
-                    is_best=True,
-                    gdrive_backup_dir=gdrive_dir,
-                    hf_repo=args.hf_repo,
-                    hf_token=args.hf_token,
+                print(
+                    f"[SFT | Step {step:04d}/{args.max_steps}] "
+                    f"Domain: [{sample.domain}] "
+                    f"Loss: {cur_loss:.4f} | "
+                    f"PPL: {ppl:.2f} | "
+                    f"Speed: {tok_speed:.0f} tok/s | "
+                    f"Targets: {accum_tokens} | "
+                    f"Shard: {sample.shard}",
+                    flush=True,
                 )
 
-            # Regular Checkpoint Interval with Loss Spike Guard
-            if step % args.checkpoint_interval == 0 or step >= args.max_steps:
-                if best_loss < float("inf") and not is_checkpoint_loss_healthy(cur_loss, ref_best_loss=best_loss):
-                    print(
-                        f"[SFT Loss Spike Guard] Step {step:04d}: Current loss {cur_loss:.4f} is diverged (vs best {best_loss:.4f}). "
-                        f"Skipping regular checkpoint save to protect normal backups from divergence pollution!",
-                        flush=True,
-                    )
-                else:
+                accum_loss = 0.0
+                accum_tokens = 0
+
+                # Best Milestone Tracking
+                if cur_loss < best_loss and (best_loss - cur_loss >= 0.005 or step >= args.max_steps):
+                    best_loss = cur_loss
+                    print(f"[Milestone] >>> Committing Best SFT Checkpoint: {best_loss:.4f} <<<", flush=True)
                     save_sft_checkpoint(
                         model=model,
                         optimizer=optimizer,
                         scaler=scaler,
                         config=config,
                         tokenizer_path=tok_file,
-                        output_dir=args.output_dir,
+                        output_dir=best_dir,
                         step=step,
                         loss=cur_loss,
                         best_loss=best_loss,
                         consumed_samples=step * args.grad_accum,
-                        is_best=False,
+                        is_best=True,
                         gdrive_backup_dir=gdrive_dir,
                         hf_repo=args.hf_repo,
                         hf_token=args.hf_token,
+                        ledger_path=ledger_path,
+                        max_shard_mb=args.max_shard_mb,
                     )
-                ledger.save()
 
-            # Live Multi-Domain Scoring Benchmark (GSM8K Math + Code + Kannada + Reasoning + STEM)
-            if step % args.benchmark_interval == 0 or step % args.probe_interval == 0 or step == 1 or step >= args.max_steps:
-                run_sft_scoring_benchmark(
-                    model=model,
-                    tokenizer=tokenizer,
-                    device=device,
-                    step=step,
-                    output_dir=args.output_dir,
-                    external_benchmark_file=args.benchmark_file,
-                )
+                # Regular Checkpoint Interval with Loss Spike Guard
+                if step % args.checkpoint_interval == 0 or step >= args.max_steps:
+                    if best_loss < float("inf") and not is_checkpoint_loss_healthy(cur_loss, ref_best_loss=best_loss):
+                        print(
+                            f"[SFT Loss Spike Guard] Step {step:04d}: Current loss {cur_loss:.4f} is diverged (vs best {best_loss:.4f}). "
+                            f"Skipping regular checkpoint save to protect normal backups from divergence pollution!",
+                            flush=True,
+                        )
+                    else:
+                        save_sft_checkpoint(
+                            model=model,
+                            optimizer=optimizer,
+                            scaler=scaler,
+                            config=config,
+                            tokenizer_path=tok_file,
+                            output_dir=args.output_dir,
+                            step=step,
+                            loss=cur_loss,
+                            best_loss=best_loss,
+                            consumed_samples=step * args.grad_accum,
+                            is_best=False,
+                            gdrive_backup_dir=gdrive_dir,
+                            hf_repo=args.hf_repo,
+                            hf_token=args.hf_token,
+                            ledger_path=ledger_path,
+                            max_shard_mb=args.max_shard_mb,
+                        )
+                    ledger.save()
+
+                # Periodic SFT Model Promotion
+                if getattr(args, "promote_interval", 0) > 0 and step % args.promote_interval == 0:
+                    promoted_target = args.promoted_dir if getattr(args, "promoted_dir", None) else os.path.join("storage/models", "tara_promoted_sft_v1")
+                    best_cand = best_dir if (os.path.exists(os.path.join(best_dir, "model.safetensors")) or os.path.exists(os.path.join(best_dir, "model.safetensors.index.json"))) else args.output_dir
+                    promote_sft_checkpoint(
+                        source_checkpoint_dir=best_cand,
+                        promoted_dir=promoted_target,
+                        stage_id="sft_stage1",
+                        hf_repo=args.hf_repo,
+                        hf_token=args.hf_token,
+                        step=step,
+                    )
+
+                # Live Multi-Domain Scoring Benchmark (GSM8K Math + Code + Kannada + Reasoning + STEM)
+                if step % args.benchmark_interval == 0 or step % args.probe_interval == 0 or step == 1 or step >= args.max_steps:
+                    run_sft_scoring_benchmark(
+                        model=model,
+                        tokenizer=tokenizer,
+                        device=device,
+                        step=step,
+                        output_dir=args.output_dir,
+                        external_benchmark_file=args.benchmark_file,
+                    )
 
     # Final Checkpoint Save
     save_sft_checkpoint(
@@ -1239,6 +1669,8 @@ def main():
         gdrive_backup_dir=gdrive_dir,
         hf_repo=args.hf_repo,
         hf_token=args.hf_token,
+        ledger_path=ledger_path,
+        max_shard_mb=args.max_shard_mb,
     )
     ledger.save()
 
@@ -1252,8 +1684,23 @@ def main():
         external_benchmark_file=args.benchmark_file,
     )
 
+    # Final SFT Model Promotion
+    promoted_target = args.promoted_dir if getattr(args, "promoted_dir", None) else os.path.join("storage/models", "tara_promoted_sft_v1")
+    best_cand = best_dir if (os.path.exists(os.path.join(best_dir, "model.safetensors")) or os.path.exists(os.path.join(best_dir, "model.safetensors.index.json"))) else args.output_dir
+    promote_sft_checkpoint(
+        source_checkpoint_dir=best_cand,
+        promoted_dir=promoted_target,
+        stage_id="sft_stage1",
+        hf_repo=args.hf_repo,
+        hf_token=args.hf_token,
+        step=step,
+    )
+
     print("=" * 80, flush=True)
-    print(f"[SFT Complete] Finished {step} steps. Best SFT Loss: {best_loss:.4f}", flush=True)
+    print(f"[SFT Complete & Promoted] Finished {step} steps. Best SFT Loss: {best_loss:.4f}", flush=True)
+    print(f"[Deployment Model] Ready at: {promoted_target}", flush=True)
+    print(f"[Continuation Ready] Full training state, optimizer, and shard ledgers preserved in {args.output_dir}.", flush=True)
+    print(f"[Dynamic SFT Continuation] To continue training dynamically beyond {step} steps, expand --max-steps or set SFT_MAX_STEPS.", flush=True)
     print("=" * 80, flush=True)
 
 

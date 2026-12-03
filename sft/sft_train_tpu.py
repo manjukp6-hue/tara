@@ -4230,11 +4230,15 @@ def train_sft_tpu(args):
 
     restored_opt = None
     if resume_path and ep > 0:
-        # Build exact stacked/untied optimizer shape template with zero TPU HBM allocation
+        # Build exact stacked/untied bfloat16 optimizer shape template with zero TPU HBM allocation
         _stacked_tpl = _stack_layers_for_scan(dict(params), config["num_hidden_layers"])
         _stacked_tpl.pop("lm_head.weight", None)
-        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_tpl)
-        del _stacked_tpl
+        _stacked_bf16_tpl = jax.tree_util.tree_map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.bfloat16) if hasattr(x, "shape") else x,
+            _stacked_tpl,
+        )
+        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_bf16_tpl)
+        del _stacked_tpl, _stacked_bf16_tpl
         params, start_step, best_loss, restored_opt = load_sft_params(
             resume_path, params, opt_state_template=_opt_state_tmp
         )
@@ -4308,9 +4312,19 @@ def train_sft_tpu(args):
     params_rep = _replicate_for_pmap(params)
     del params
     if restored_opt is not None:
-        opt_state_rep = _replicate_for_pmap(restored_opt)
-        del restored_opt
-        print("[Optimizer] Warm resumed from saved state (TPU->TPU).", flush=True)
+        def _replicate_with_template(tree, template):
+            mesh = jax.sharding.Mesh(np.array(devices), ("devices",))
+            sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("devices"))
+            def _rep(x, t):
+                target_dtype = t.dtype if hasattr(t, "dtype") else None
+                x_arr = jnp.asarray(x, dtype=target_dtype) if target_dtype is not None else jnp.asarray(x)
+                per_dev = [jax.device_put(x_arr[None, ...], d) for d in devices]
+                return jax.make_array_from_single_device_arrays((len(devices),) + x_arr.shape, sharding, per_dev)
+            return jax.tree_util.tree_map(_rep, tree, template)
+
+        opt_state_rep = _replicate_with_template(restored_opt, _opt_state_tmp)
+        del restored_opt, _opt_state_tmp
+        print("[Optimizer] Warm resumed from saved state (TPU->TPU, exact leaf dtypes).", flush=True)
     else:
         opt_state_rep = jax.pmap(optimizer.init)(params_rep)
         print("[Optimizer] Cold-started directly across TPU devices (bfloat16 HBM-safe).", flush=True)

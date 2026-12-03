@@ -4257,6 +4257,7 @@ def train_sft_tpu(args):
     ema_alpha = 0.05
     t_start = time.time()
     epoch = 0
+    last_best_save_step = -100
 
     print(f"[SFT TPU] Starting from step {step}. Max steps: {args.max_steps}. Grad accum: {args.grad_accum}.", flush=True)
 
@@ -4364,14 +4365,23 @@ def train_sft_tpu(args):
                         tree,
                     )
 
-                need_ckpt = (cur_loss < best_loss and (best_loss - cur_loss >= 0.005 or step >= args.max_steps)) or (step % args.checkpoint_interval == 0)
-                need_eval = (step % args.probe_interval == 0) or (step % args.benchmark_interval == 0)
+                is_milestone = cur_loss < best_loss and (
+                    (step - last_best_save_step >= 25 and best_loss - cur_loss >= 0.02)
+                    or step >= args.max_steps
+                )
+                need_ckpt = is_milestone or (step % args.checkpoint_interval == 0)
+                need_eval = (
+                    (step % args.probe_interval == 0)
+                    or (step % args.benchmark_interval == 0)
+                    or step >= args.max_steps
+                )
                 params = _pull_cpu(params_rep) if (need_ckpt or need_eval) else None
                 opt_state = _pull_cpu(opt_state_rep) if need_ckpt else None
 
                 # --- Best Milestone ---
-                if cur_loss < best_loss and (best_loss - cur_loss >= 0.005 or step >= args.max_steps):
+                if is_milestone:
                     best_loss = cur_loss
+                    last_best_save_step = step
                     print(f"[Milestone] >>> Best SFT Loss: {best_loss:.4f} <<<", flush=True)
                     os.makedirs(best_milestone_dir, exist_ok=True)
                     save_sft_checkpoint(
@@ -4431,7 +4441,6 @@ def train_sft_tpu(args):
                 if (
                     step % args.benchmark_interval == 0
                     or step % args.probe_interval == 0
-                    or step == 1
                     or step >= args.max_steps
                 ):
                     run_sft_benchmark(
@@ -4439,6 +4448,8 @@ def train_sft_tpu(args):
                         output_dir=args.output_dir,
                         external_file=args.benchmark_file,
                     )
+
+                del params, opt_state
 
             if step >= args.max_steps:
                 break

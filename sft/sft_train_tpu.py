@@ -2037,66 +2037,64 @@ def chunked_cross_entropy(
     chunk_size: int = 512,
 ) -> jnp.ndarray:
     """
-    Computes CE loss in vocab chunks to avoid [B*T, V] allocation.
-    hidden:       [B*T, H]  bfloat16
-    embed_weight: [V, H]    float32
-    labels:       [B*T]     int32  (-100 = masked)
-    Returns scalar float32 loss.
+    Computes exact CE loss via a single jax.lax.scan online-logsumexp pass
+    with jax.checkpoint. Avoids unrolling hundreds of vocab chunks in XLA HLO
+    (which otherwise causes 200+ GB host RAM during compilation) and never
+    materializes [B*T, V] in HBM.
     """
     b_t = hidden.shape[0]
     vocab_size = embed_weight.shape[0]
 
-    # Only compute loss for non-masked positions
     valid_mask = labels != -100  # [B*T]
     n_valid = jnp.sum(valid_mask).astype(jnp.float32)
 
     hidden_f32 = hidden.astype(jnp.float32)
     ew_f32 = embed_weight.astype(jnp.float32)
 
-    # Compute log-sum-exp in chunks to avoid [B*T, V] peak memory
-    # We accumulate the full log-softmax in a numerically stable way:
-    # For each token, we need log P(label) = logit(label) - log(sum_v exp(logit(v)))
-    # We scan through vocab chunks to compute log(Z) = logsumexp over all chunks.
+    # Direct gather for target token logits (no vocab loop needed)
+    safe_labels = jnp.clip(labels, 0, vocab_size - 1)
+    label_logits = jnp.sum(hidden_f32 * ew_f32[safe_labels], axis=-1)  # [B*T]
 
-    # Step 1: gather label logits and find global max for numerical stability
-    # Compute in chunks, track running max and running sum
-    running_sum = jnp.zeros(b_t, dtype=jnp.float32)
-    running_max = jnp.full(b_t, -1e30, dtype=jnp.float32)
+    # Pad vocab dimension to an exact multiple of chunk_size for jax.lax.scan
+    n_chunks = (vocab_size + chunk_size - 1) // chunk_size
+    padded_v = n_chunks * chunk_size
+    pad_rows = padded_v - vocab_size
+    if pad_rows > 0:
+        ew_padded = jnp.pad(ew_f32, ((0, pad_rows), (0, 0)))
+        valid_v = jnp.concatenate([
+            jnp.ones(vocab_size, dtype=jnp.bool_),
+            jnp.zeros(pad_rows, dtype=jnp.bool_),
+        ])
+    else:
+        ew_padded = ew_f32
+        valid_v = jnp.ones(vocab_size, dtype=jnp.bool_)
 
-    # First pass: find max per token
-    for start in range(0, vocab_size, chunk_size):
-        end = min(start + chunk_size, vocab_size)
-        chunk_logits = hidden_f32 @ ew_f32[start:end].T  # [B*T, chunk]
-        chunk_max = jnp.max(chunk_logits, axis=-1)  # [B*T]
-        running_max = jnp.maximum(running_max, chunk_max)
+    ew_chunks = ew_padded.reshape(n_chunks, chunk_size, ew_f32.shape[1])
+    valid_chunks = valid_v.reshape(n_chunks, chunk_size)
 
-    # Second pass: compute Z = sum exp(logit - max)
-    running_sum = jnp.zeros(b_t, dtype=jnp.float32)
-    for start in range(0, vocab_size, chunk_size):
-        end = min(start + chunk_size, vocab_size)
-        chunk_logits = hidden_f32 @ ew_f32[start:end].T
-        running_sum += jnp.sum(jnp.exp(chunk_logits - running_max[:, None]), axis=-1)
+    @jax.checkpoint
+    def _online_lse_step(carry, chunk_inputs):
+        running_max, running_sum = carry
+        ew_c, v_c = chunk_inputs
+        logits = hidden_f32 @ ew_c.T  # [B*T, chunk_size]
+        logits = jnp.where(v_c[None, :], logits, -1e30)
+        c_max = jnp.max(logits, axis=-1)
+        new_max = jnp.maximum(running_max, c_max)
+        new_sum = (
+            running_sum * jnp.exp(running_max - new_max)
+            + jnp.sum(jnp.exp(logits - new_max[:, None]), axis=-1)
+        )
+        return (new_max, new_sum), None
 
-    log_z = jnp.log(running_sum + 1e-30) + running_max  # [B*T]
+    init_max = jnp.full(b_t, -1e30, dtype=jnp.float32)
+    init_sum = jnp.zeros(b_t, dtype=jnp.float32)
+    (final_max, final_sum), _ = jax.lax.scan(
+        _online_lse_step, (init_max, init_sum), (ew_chunks, valid_chunks)
+    )
 
-    # Third pass: gather label logits
-    # We need logit[token, label_id] for each token
-    # Map labels to chunk indices
-    label_logits = jnp.zeros(b_t, dtype=jnp.float32)
-    for start in range(0, vocab_size, chunk_size):
-        end = min(start + chunk_size, vocab_size)
-        chunk_logits = hidden_f32 @ ew_f32[start:end].T  # [B*T, chunk]
-        # For each token, extract logit at its label if label falls in [start, end)
-        in_chunk = (labels >= start) & (labels < end) & valid_mask
-        local_idx = jnp.clip(labels - start, 0, end - start - 1)
-        gathered = chunk_logits[jnp.arange(b_t), local_idx]
-        label_logits = jnp.where(in_chunk, gathered, label_logits)
-
-    # CE = -(label_logit - log_Z) averaged over valid tokens
-    per_token_loss = -(label_logits - log_z)
-    per_token_loss = jnp.where(valid_mask, per_token_loss, 0.0)
-    total_loss = jnp.sum(per_token_loss) / jnp.maximum(n_valid, 1.0)
-    return total_loss
+    log_z = jnp.log(final_sum + 1e-30) + final_max  # [B*T]
+    per_token_loss = jnp.where(valid_mask, -(label_logits - log_z), 0.0)
+    return jnp.sum(per_token_loss) / jnp.maximum(n_valid, 1.0)
 
 
 # ===========================================================================

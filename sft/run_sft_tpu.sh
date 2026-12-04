@@ -84,6 +84,8 @@ check_dep pyarrow "pyarrow"
 # Checkpoint Selection: Check Resume Folder First; Only on Fresh Start Check Pretraining Folders
 # ---------------------------------------------------------------------------
 HAS_RESUME=0
+RESUME_PATH_FILE="/tmp/tara_sft_resume_path_$$.txt"
+rm -f "$RESUME_PATH_FILE"
 CHECK_RESUME_CMD="
 import sys, os
 sys.path.insert(0, '$SCRIPT_DIR')
@@ -95,9 +97,15 @@ step, path = resolve_highest_sft_checkpoint(
     hf_token='${HF_TOKEN:-}'
 )
 if step > 0 and path:
-    print(path)
+    with open('$RESUME_PATH_FILE', 'w') as f:
+        f.write(path)
 "
-RESUME_CHECKPOINT_DIR=$(python3 -c "$CHECK_RESUME_CMD" 2>/dev/null | tail -n1 || true)
+python3 -c "$CHECK_RESUME_CMD" || true
+RESUME_CHECKPOINT_DIR=""
+if [ -f "$RESUME_PATH_FILE" ]; then
+    RESUME_CHECKPOINT_DIR="$(cat "$RESUME_PATH_FILE")"
+    rm -f "$RESUME_PATH_FILE"
+fi
 
 if [ -n "$RESUME_CHECKPOINT_DIR" ] && [ -d "$RESUME_CHECKPOINT_DIR" ]; then
     echo "[CHECKPOINT PRIORITY] Found existing SFT resume checkpoint: $RESUME_CHECKPOINT_DIR"
@@ -111,6 +119,8 @@ if [ "$HAS_RESUME" -eq 0 ]; then
     echo "[CHECKPOINT PRIORITY] Checking pretraining folders for highest/best base checkpoint..."
     if [ ! -f "${MODEL_DIR}/config.json" ] || [ ! -f "${MODEL_DIR}/tokenizer.json" ]; then
         WORK_PARENT="$(dirname "$OUTPUT_DIR")"
+        BASE_PATH_FILE="/tmp/tara_sft_base_path_$$.txt"
+        rm -f "$BASE_PATH_FILE"
         RESOLVE_CMD="
 import sys
 sys.path.insert(0, '$SCRIPT_DIR')
@@ -120,9 +130,16 @@ step, path = resolve_highest_base_checkpoint(
     hf_token='${HF_TOKEN:-}',
     target_work_dir='$WORK_PARENT'
 )
-print(path)
+if path:
+    with open('$BASE_PATH_FILE', 'w') as f:
+        f.write(path)
 "
-        RESOLVED_DIR=$(python3 -c "$RESOLVE_CMD" 2>/dev/null | tail -n1)
+        python3 -c "$RESOLVE_CMD" || true
+        RESOLVED_DIR=""
+        if [ -f "$BASE_PATH_FILE" ]; then
+            RESOLVED_DIR="$(cat "$BASE_PATH_FILE")"
+            rm -f "$BASE_PATH_FILE"
+        fi
         if [ -n "$RESOLVED_DIR" ] && [ -f "$RESOLVED_DIR/config.json" ]; then
             MODEL_DIR="$RESOLVED_DIR"
             echo "[BASE MODEL] Dynamically resolved base checkpoint to: ${MODEL_DIR}"

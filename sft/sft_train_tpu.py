@@ -4091,6 +4091,22 @@ def build_canonical_sft_benchmark_suite(external_file: Optional[str] = None) -> 
     return probes
 
 
+_BENCH_JIT_CACHE: Dict[Tuple[int, int, int], Any] = {}
+
+
+def _get_jit_eval_logits_fn(config: Dict[str, Any]):
+    """Returns a cached single-device @jax.jit function returning logits for fixed-shape [1, S]."""
+    key = (int(config["hidden_size"]), int(config["num_hidden_layers"]), int(config["vocab_size"]))
+    if key not in _BENCH_JIT_CACHE:
+        @jax.jit
+        def _eval_logits(params, input_ids, sin_c, cos_c):
+            hidden = causal_lm_forward(params, input_ids, config, sin_c, cos_c)
+            embed_weight = params.get("lm_head.weight", params["model.embed_tokens.weight"])
+            return hidden[0].astype(jnp.float32) @ embed_weight.astype(jnp.float32).T
+        _BENCH_JIT_CACHE[key] = _eval_logits
+    return _BENCH_JIT_CACHE[key]
+
+
 def run_sft_benchmark(
     params: Dict,
     tokenizer: StandaloneTaraTokenizer,
@@ -4108,6 +4124,30 @@ def run_sft_benchmark(
     head_dim = config["head_dim"]
     im_end_id = tokenizer.im_end_id
 
+    # Pre-encode all probes to pick ONE fixed padded eval_seq_len (1 XLA compile total!)
+    encoded_probes = []
+    max_needed_len = 64
+    for probe in probes:
+        prompt_str, target_str = format_chat_prompt(probe.prompt, probe.expected_completion)
+        enc_p = tokenizer.encode(prompt_str)
+        p_ids = enc_p.ids if hasattr(enc_p, "ids") else list(enc_p)
+        enc_t = tokenizer.encode(target_str)
+        t_ids = enc_t.ids if hasattr(enc_t, "ids") else list(enc_t)
+        max_needed_len = max(max_needed_len, len(p_ids) + len(t_ids), len(p_ids) + max_gen_tokens)
+        encoded_probes.append((probe, p_ids, t_ids))
+
+    # Round up to next multiple of 128 (capped at config max_position_embeddings)
+    max_pos = int(config.get("max_position_embeddings", 2048))
+    eval_seq_len = min(max_pos, ((max_needed_len + 127) // 128) * 128)
+    print(f"[Benchmark] Step {step:04d}: running {n_probes} probes (fixed eval_seq_len={eval_seq_len}, 1 XLA compile)...", flush=True)
+
+    eval_dev = jax.devices()[0]
+    eval_params = jax.device_put(params, eval_dev)
+    sin_c, cos_c = build_rope_cache(eval_seq_len, head_dim, rope_theta)
+    sin_c = jax.device_put(sin_c, eval_dev)
+    cos_c = jax.device_put(cos_c, eval_dev)
+    jit_eval_logits = _get_jit_eval_logits_fn(config)
+
     sum_acc = 0.0
     sum_loss = 0.0
     sum_ppl = 0.0
@@ -4115,45 +4155,45 @@ def run_sft_benchmark(
     domain_stats: Dict[str, Any] = {}
     sample_gens: List[Dict] = []
 
-    for probe in probes:
+    for idx_probe, (probe, p_ids, t_ids) in enumerate(encoded_probes, 1):
+        if idx_probe == 1 or idx_probe % 30 == 0 or idx_probe == n_probes:
+            print(f"[Benchmark] Progress: {idx_probe}/{n_probes} probes...", flush=True)
         dom = probe.domain
         if dom not in domain_stats:
             domain_stats[dom] = {"count": 0, "top1_sum": 0.0, "loss_sum": 0.0, "ppl_sum": 0.0, "matches": 0}
 
-        prompt_str, target_str = format_chat_prompt(probe.prompt, probe.expected_completion)
-        enc_p = tokenizer.encode(prompt_str)
-        p_ids = enc_p.ids if hasattr(enc_p, "ids") else list(enc_p)
-        enc_t = tokenizer.encode(target_str)
-        t_ids = enc_t.ids if hasattr(enc_t, "ids") else list(enc_t)
-
-        full_ids = np.array([p_ids + t_ids], dtype=np.int32)
-        seq_len = full_ids.shape[1]
-        sin_c, cos_c = build_rope_cache(seq_len, head_dim, rope_theta)
-
-        # Teacher-forced loss
+        # Teacher-forced loss (padded to eval_seq_len)
         try:
-            hidden = causal_lm_forward(params, jnp.array(full_ids), config, sin_c, cos_c)
-            h_shift = hidden[0, len(p_ids)-1: len(p_ids)+len(t_ids)-1, :]
-            lbl_t = jnp.array(t_ids, dtype=jnp.int32)
-            embed_weight = params.get("lm_head.weight", params["model.embed_tokens.weight"])
-            logits = h_shift.astype(jnp.float32) @ embed_weight.astype(jnp.float32).T
-            probe_loss = float(jnp.mean(
-                optax.softmax_cross_entropy_with_integer_labels(logits=logits, labels=lbl_t)
-            ))
-            probe_ppl = math.exp(min(probe_loss, 20.0))
-            pred_ids_arr = jnp.argmax(logits, axis=-1)
-            probe_acc = float(jnp.mean((pred_ids_arr == lbl_t).astype(jnp.float32))) * 100.0
+            seq_tokens = (p_ids + t_ids)[:eval_seq_len]
+            p_len = min(len(p_ids), eval_seq_len - 1)
+            t_slice = seq_tokens[p_len:]
+            padded = np.zeros((1, eval_seq_len), dtype=np.int32)
+            padded[0, :len(seq_tokens)] = seq_tokens
+            logits_all = np.asarray(jax.device_get(jit_eval_logits(eval_params, jax.device_put(padded, eval_dev), sin_c, cos_c)))
+            if len(t_slice) > 0 and p_len >= 1:
+                logits_np = logits_all[p_len - 1: p_len + len(t_slice) - 1, :]
+                lbl_t = jnp.array(t_slice, dtype=jnp.int32)
+                probe_loss = float(jnp.mean(
+                    optax.softmax_cross_entropy_with_integer_labels(logits=jnp.array(logits_np), labels=lbl_t)
+                ))
+                probe_ppl = math.exp(min(probe_loss, 20.0))
+                pred_ids_arr = np.argmax(logits_np, axis=-1)
+                probe_acc = float(np.mean(pred_ids_arr == np.array(t_slice, dtype=np.int32))) * 100.0
+            else:
+                probe_loss, probe_ppl, probe_acc = 0.0, 1.0, 0.0
         except Exception:
             probe_loss, probe_ppl, probe_acc = 0.0, 1.0, 0.0
 
-        # Greedy generation
-        generated = list(p_ids)
-        gen_sin, gen_cos = build_rope_cache(len(generated) + max_gen_tokens, head_dim, rope_theta)
+        # Greedy generation (fixed eval_seq_len, zero XLA recompiles!)
+        generated = list(p_ids[:eval_seq_len - 1])
         for _ in range(max_gen_tokens):
-            gen_ids = np.array([generated], dtype=np.int32)
+            if len(generated) >= eval_seq_len:
+                break
             try:
-                h = causal_lm_forward(params, jnp.array(gen_ids), config, gen_sin, gen_cos)
-                lgt = (h[0, -1, :].astype(jnp.float32) @ params.get("lm_head.weight", params["model.embed_tokens.weight"]).astype(jnp.float32).T)
+                padded_gen = np.zeros((1, eval_seq_len), dtype=np.int32)
+                padded_gen[0, :len(generated)] = generated
+                logits_all = np.asarray(jax.device_get(jit_eval_logits(eval_params, jax.device_put(padded_gen, eval_dev), sin_c, cos_c)))
+                lgt = logits_all[len(generated) - 1].copy()
 
                 # N-gram repeat blocking
                 if no_repeat_ngram > 0 and len(generated) >= no_repeat_ngram - 1:
@@ -4161,16 +4201,15 @@ def run_sft_benchmark(
                     for w_idx in range(len(generated) - no_repeat_ngram + 1):
                         if generated[w_idx: w_idx + no_repeat_ngram - 1] == pfx:
                             banned = generated[w_idx + no_repeat_ngram - 1]
-                            lgt = lgt.at[banned].set(-1e9)
+                            lgt[banned] = -1e9
 
                 # Repetition penalty
                 if rep_penalty > 1.0:
-                    unique_ids = set(generated)
-                    for uid in unique_ids:
+                    for uid in set(generated):
                         v = float(lgt[uid])
-                        lgt = lgt.at[uid].set(v / rep_penalty if v > 0 else v * rep_penalty)
+                        lgt[uid] = v / rep_penalty if v > 0 else v * rep_penalty
 
-                next_id = int(jnp.argmax(lgt))
+                next_id = int(np.argmax(lgt))
             except Exception:
                 break
             if next_id == im_end_id:

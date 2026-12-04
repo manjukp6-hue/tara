@@ -2987,42 +2987,44 @@ def resolve_highest_sft_checkpoint(
                         selected_hf = (c0[0], c0[3], c0[4])
 
                 sel_step, sel_prefix, sel_is_best = selected_hf
-                print(f"[HF Restore] Downloading verified checkpoint from https://huggingface.co/{hf_repo} (subfolder: '{sel_prefix}')...", flush=True)
-                download_cache = snapshot_download(
-                    repo_id=hf_repo,
-                    repo_type="model",
-                    token=hf_token,
-                    allow_patterns=[f"{sel_prefix}/*"],
-                    max_workers=8,
-                )
-                src_dir = os.path.join(download_cache, sel_prefix)
-                if not os.path.isdir(src_dir):
-                    src_dir = download_cache
-
                 target_local_dir = os.path.join(
                     local_output_dir,
                     "best_milestone" if sel_is_best else f"step_{sel_step}",
                 )
-                print(f"[HF Restore] Verifying downloaded checkpoint in '{src_dir}'...", flush=True)
-                ok_st, reason_st = verify_sft_checkpoint_strict(src_dir, require_optimizer=require_optimizer, is_tpu=True)
-                if ok_st:
-                    os.makedirs(target_local_dir, exist_ok=True)
-                    for item in sorted(os.listdir(src_dir)):
+                os.makedirs(target_local_dir, exist_ok=True)
+                print(f"[HF Restore] Downloading checkpoint directly to '{target_local_dir}' (no HF cache) from https://huggingface.co/{hf_repo} ({sel_prefix})...", flush=True)
+                snapshot_download(
+                    repo_id=hf_repo,
+                    repo_type="model",
+                    token=hf_token,
+                    allow_patterns=[f"{sel_prefix}/*"],
+                    local_dir=target_local_dir,
+                    max_workers=8,
+                )
+                nested_src = os.path.join(target_local_dir, sel_prefix)
+                if os.path.isdir(nested_src):
+                    for item in sorted(os.listdir(nested_src)):
                         if item.endswith(".tmp") or item.endswith(".temp") or item.startswith("."):
                             continue
-                        s_f = os.path.join(src_dir, item)
+                        s_f = os.path.join(nested_src, item)
                         d_f = os.path.join(target_local_dir, item)
                         if os.path.lexists(d_f):
                             if os.path.isdir(d_f) and not os.path.islink(d_f):
                                 shutil.rmtree(d_f, ignore_errors=True)
                             else:
                                 os.unlink(d_f)
-                        if os.path.isfile(s_f):
-                            size_mb = os.path.getsize(s_f) / (1024 ** 2)
-                            print(f"[HF Restore] Saving {item} ({size_mb:.1f} MB) -> {target_local_dir}", flush=True)
-                            shutil.copy2(s_f, d_f)
-                        elif os.path.isdir(s_f):
-                            shutil.copytree(s_f, d_f)
+                        shutil.move(s_f, d_f)
+                    top_nested = sel_prefix.split("/")[0]
+                    top_nested_path = os.path.join(target_local_dir, top_nested)
+                    if os.path.isdir(top_nested_path):
+                        shutil.rmtree(top_nested_path, ignore_errors=True)
+                dot_cache = os.path.join(target_local_dir, ".cache")
+                if os.path.isdir(dot_cache):
+                    shutil.rmtree(dot_cache, ignore_errors=True)
+
+                print(f"[HF Restore] Verifying checkpoint in '{target_local_dir}'...", flush=True)
+                ok_st, reason_st = verify_sft_checkpoint_strict(target_local_dir, require_optimizer=require_optimizer, is_tpu=True)
+                if ok_st:
                     s, l, bl = _extract_meta(target_local_dir)
                     if s > 0:
                         print(f"[HF Restore] All resume files saved & verified in '{target_local_dir}' (Step {s}).", flush=True)

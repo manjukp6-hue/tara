@@ -2589,17 +2589,30 @@ def load_sft_params(
             print(f"[Resume] npy load error: {e}", flush=True)
 
     if loaded is not None:
+        matched_tensors = 0
+        loaded_params = 0
+        loaded_bytes = 0
+        total_template_tensors = sum(1 for k in params_template if k != "lm_head.weight")
         for k in params_template:
             if k == "lm_head.weight":
                 continue
             if k in loaded:
                 if np.array(params_template[k]).shape == loaded[k].shape:
                     params_template[k] = jnp.array(loaded[k], dtype=jnp.float32)
+                    matched_tensors += 1
+                    loaded_params += int(loaded[k].size)
+                    loaded_bytes += int(loaded[k].nbytes)
                 else:
                     print(f"[Resume] Shape mismatch for {k}: expected {np.array(params_template[k]).shape}, got {loaded[k].shape}", flush=True)
         # Retie lm_head
         params_template["lm_head.weight"] = params_template["model.embed_tokens.weight"]
-        print(f"[Resume] Model weights loaded from {checkpoint_dir}", flush=True)
+        print(
+            f"[Resume] Model weights loaded from {checkpoint_dir} "
+            f"({matched_tensors}/{total_template_tensors} tensors, {loaded_params:,} params, {loaded_bytes / (1024 ** 2):.1f} MB)",
+            flush=True,
+        )
+    else:
+        print(f"[Resume ERROR] No model weights (.safetensors/.npy) were loaded from {checkpoint_dir}!", flush=True)
 
     # Load optimizer state (TPU->TPU warm resume; GPU->TPU cold-starts)
     restored_opt = None

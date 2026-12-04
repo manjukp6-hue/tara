@@ -2881,50 +2881,149 @@ def resolve_highest_sft_checkpoint(
                     s, l, bl = _extract_meta(cand)
                     if s > 0:
                         candidates.append((s, l, bl, cand))
+                    elif item in ("normal_checkpoint", "best_milestone"):
+                        for sub_item in os.listdir(cand):
+                            sub_cand = os.path.join(cand, sub_item)
+                            if os.path.isdir(sub_cand):
+                                s2, l2, bl2 = _extract_meta(sub_cand)
+                                if s2 > 0:
+                                    candidates.append((s2, l2, bl2, sub_cand))
 
     scan_root(local_output_dir)
     if gdrive_dir:
         scan_root(gdrive_dir)
 
-    # HF scan (checks both nural_sft/step_XXXX and nural_sft/best_milestone)
+    # HF scan & restore (matches pretraining TPU: probe metadata first, health-audit,
+    # then snapshot_download into HF cache and atomic flat restore into local_output_dir)
     if hf_repo and not candidates:
         try:
-            from huggingface_hub import HfApi, snapshot_download
+            from huggingface_hub import HfApi, hf_hub_download, snapshot_download
             api = HfApi(token=hf_token)
             files = api.list_repo_files(hf_repo, repo_type="model")
-            hf_prefixes: List[Tuple[str, str]] = []
-            steps_found = []
-            has_best_milestone = False
+            file_set = set(files)
+            hf_groups: Dict[str, Dict[str, Any]] = {}
             for f in files:
-                m = re.search(r"nural_sft/step_(\d+)/", f)
-                if m:
-                    steps_found.append(int(m.group(1)))
-                elif f.startswith("nural_sft/best_milestone/"):
-                    has_best_milestone = True
-            if steps_found:
-                max_step = max(steps_found)
-                hf_prefixes.append((f"nural_sft/step_{max_step:04d}", f"hf_step_{max_step:04d}"))
-            if has_best_milestone:
-                hf_prefixes.append(("nural_sft/best_milestone", "hf_best_milestone"))
+                m_norm = re.search(r"^(nural_sft/normal_checkpoint/step_(\d+))/", f)
+                m_best = re.search(r"^(nural_sft/best_milestone/step_(\d+))/", f)
+                m_legacy = re.search(r"^(nural_sft/step_(\d+))/", f)
+                if m_norm:
+                    prefix, step_val, is_best_grp = m_norm.group(1), int(m_norm.group(2)), False
+                elif m_best:
+                    prefix, step_val, is_best_grp = m_best.group(1), int(m_best.group(2)), True
+                elif m_legacy:
+                    prefix, step_val, is_best_grp = m_legacy.group(1), int(m_legacy.group(2)), False
+                elif f.startswith("nural_sft/best_milestone/") and not re.search(r"^nural_sft/best_milestone/step_\d+/", f):
+                    prefix, step_val, is_best_grp = "nural_sft/best_milestone", 0, True
+                else:
+                    continue
 
-            dl_root = _resolve_tmp_staging_root() if (
-                os.path.exists("/kaggle/temp") or os.path.exists("/kaggle") or os.environ.get("KAGGLE_KERNEL_RUN_TYPE")
-            ) else local_output_dir
+                if prefix not in hf_groups:
+                    hf_groups[prefix] = {
+                        "prefix": prefix,
+                        "step": step_val,
+                        "is_best": is_best_grp,
+                        "has_weights": False,
+                    }
+                if "safetensors" in f:
+                    hf_groups[prefix]["has_weights"] = True
 
-            for prefix, folder_name in hf_prefixes:
-                dl_dir = os.path.join(dl_root, folder_name)
-                snapshot_download(
+            # Probe metadata JSONs only (lightweight) before downloading multi-GB weights
+            hf_candidates: List[Tuple[int, float, float, str, bool]] = []
+            for prefix, info in hf_groups.items():
+                if not info["has_weights"]:
+                    continue
+                step_val = info["step"]
+                loss_val = float("inf")
+                best_loss_val = float("inf")
+                for meta_name in ("sft_checkpoint_state.json", "STAGE_METADATA.json"):
+                    meta_path = f"{prefix}/{meta_name}"
+                    if meta_path in file_set:
+                        try:
+                            local_meta = hf_hub_download(repo_id=hf_repo, filename=meta_path, token=hf_token)
+                            with open(local_meta, "r", encoding="utf-8") as mf:
+                                st = json.load(mf)
+                            step_val = int(st.get("step", step_val))
+                            loss_val = float(st.get("loss", loss_val))
+                            best_loss_val = float(st.get("best_loss", best_loss_val))
+                            break
+                        except Exception:
+                            pass
+                if step_val > 0:
+                    hf_candidates.append((step_val, loss_val, best_loss_val, prefix, info["is_best"]))
+
+            if hf_candidates:
+                hf_candidates.sort(key=lambda x: x[0], reverse=True)
+                finite_bests = [c[2] for c in hf_candidates if math.isfinite(c[2])]
+                hf_global_best = min(finite_bests) if finite_bests else float("inf")
+
+                selected_hf = None
+                for c_step, c_loss, c_best, c_prefix, c_is_best in hf_candidates:
+                    if math.isfinite(c_loss) and math.isfinite(hf_global_best) and c_loss > 1.5 * hf_global_best:
+                        print(f"[Resume HF Audit] Step {c_step} ({c_prefix}) rejected: loss {c_loss:.4f} > 1.5x best {hf_global_best:.4f}", flush=True)
+                        continue
+                    selected_hf = (c_step, c_prefix, c_is_best)
+                    break
+
+                if selected_hf is None:
+                    best_only = [c for c in hf_candidates if c[4]]
+                    if best_only:
+                        c0 = best_only[0]
+                        selected_hf = (c0[0], c0[3], True)
+                    else:
+                        c0 = hf_candidates[0]
+                        selected_hf = (c0[0], c0[3], c0[4])
+
+                sel_step, sel_prefix, sel_is_best = selected_hf
+                print(f"[HF Restore] Downloading verified checkpoint from https://huggingface.co/{hf_repo} (subfolder: '{sel_prefix}')...", flush=True)
+                download_cache = snapshot_download(
                     repo_id=hf_repo,
                     repo_type="model",
-                    local_dir=dl_dir,
-                    allow_patterns=[f"{prefix}/*"],
                     token=hf_token,
+                    allow_patterns=[f"{sel_prefix}/*"],
+                    max_workers=8,
                 )
-                sub = os.path.join(dl_dir, prefix)
-                target = sub if os.path.isdir(sub) else dl_dir
-                s, l, bl = _extract_meta(target)
-                if s > 0:
-                    candidates.append((s, l, bl, target))
+                src_dir = os.path.join(download_cache, sel_prefix)
+                if not os.path.isdir(src_dir):
+                    src_dir = download_cache
+
+                target_local_dir = os.path.join(
+                    local_output_dir,
+                    "best_milestone" if sel_is_best else f"step_{sel_step}",
+                )
+                staging_restore_dir = os.path.join(
+                    os.path.dirname(os.path.abspath(target_local_dir)) or ".",
+                    f".hf_restore_staging_{os.path.basename(target_local_dir)}_{os.getpid()}_{int(time.time())}",
+                )
+                os.makedirs(staging_restore_dir, exist_ok=True)
+                for root, _, walk_files in os.walk(src_dir):
+                    rel = os.path.relpath(root, src_dir)
+                    target_sub = os.path.join(staging_restore_dir, rel) if rel != "." else staging_restore_dir
+                    os.makedirs(target_sub, exist_ok=True)
+                    for wf in walk_files:
+                        if wf.endswith(".tmp") or wf.endswith(".temp") or wf.startswith("."):
+                            continue
+                        shutil.copy2(os.path.join(root, wf), os.path.join(target_sub, wf))
+
+                ok_st, reason_st = verify_sft_checkpoint_strict(staging_restore_dir, require_optimizer=require_optimizer, is_tpu=True)
+                if ok_st:
+                    os.makedirs(target_local_dir, exist_ok=True)
+                    for item in os.listdir(staging_restore_dir):
+                        s_f = os.path.join(staging_restore_dir, item)
+                        d_f = os.path.join(target_local_dir, item)
+                        if os.path.isfile(s_f):
+                            shutil.copy2(s_f, d_f)
+                        elif os.path.isdir(s_f):
+                            if os.path.exists(d_f):
+                                shutil.rmtree(d_f, ignore_errors=True)
+                            shutil.copytree(s_f, d_f)
+                    shutil.rmtree(staging_restore_dir, ignore_errors=True)
+                    s, l, bl = _extract_meta(target_local_dir)
+                    if s > 0:
+                        print(f"[HF Restore] Checkpoint successfully verified and synchronized into '{target_local_dir}' (Step {s}).", flush=True)
+                        candidates.append((s, l, bl, target_local_dir))
+                else:
+                    print(f"[HF Restore Error] Downloaded checkpoint failed verification ({reason_st}).", flush=True)
+                    shutil.rmtree(staging_restore_dir, ignore_errors=True)
         except Exception as e:
             print(f"[Resume HF] Skipped: {e}", flush=True)
 
@@ -3209,7 +3308,7 @@ class BackgroundUploadWorker:
                 try:
                     from huggingface_hub import HfApi
                     api = HfApi(token=hf_token)
-                    prefix = "nural_sft/best_milestone" if is_best else f"nural_sft/step_{step:04d}"
+                    prefix = _sft_hf_prefix(step, is_best)
                     t0 = time.time()
                     api.upload_folder(
                         folder_path=source_dir,
@@ -3218,6 +3317,8 @@ class BackgroundUploadWorker:
                         path_in_repo=prefix,
                         token=hf_token,
                     )
+                    if not is_best:
+                        prune_old_hf_sft_checkpoints(hf_repo, hf_token, keep_n=2)
                     print(f"[Upload Worker] HF done: {hf_repo}:{prefix} ({time.time()-t0:.1f}s)", flush=True)
                 except Exception as e:
                     print(f"[Upload Worker] HF failed for step {step}: {e}", flush=True)
@@ -3227,7 +3328,8 @@ class BackgroundUploadWorker:
                 try:
                     dest = os.path.join(
                         gdrive_dir,
-                        "best_milestone" if is_best else f"step_{step:04d}",
+                        "best_milestone" if is_best else "normal_checkpoint",
+                        f"step_{step}",
                     )
                     os.makedirs(dest, exist_ok=True)
                     for item in os.listdir(source_dir):
@@ -3256,6 +3358,12 @@ class BackgroundUploadWorker:
 # 20. HF UPLOAD / PRUNE
 # ===========================================================================
 
+def _sft_hf_prefix(step: int, is_best: bool = False) -> str:
+    """Returns the folder-wise HF path matching pretraining TPU layout."""
+    subfolder = "best_milestone" if is_best else "normal_checkpoint"
+    return f"nural_sft/{subfolder}/step_{step}"
+
+
 def upload_sft_to_hf(
     source_dir: str,
     hf_repo: Optional[str],
@@ -3268,7 +3376,7 @@ def upload_sft_to_hf(
     try:
         from huggingface_hub import HfApi
         api = HfApi(token=hf_token)
-        prefix = "nural_sft/best_milestone" if is_best else f"nural_sft/step_{step:04d}"
+        prefix = _sft_hf_prefix(step, is_best)
         print(f"[HF Upload] {hf_repo}:{prefix} ...", flush=True)
         api.upload_folder(
             folder_path=source_dir,
@@ -3277,6 +3385,8 @@ def upload_sft_to_hf(
             path_in_repo=prefix,
             token=hf_token,
         )
+        if not is_best:
+            prune_old_hf_sft_checkpoints(hf_repo, hf_token, keep_n=2)
         print(f"[HF Upload] Done.", flush=True)
     except Exception as e:
         print(f"[HF Upload] Failed: {e}", flush=True)
@@ -3295,12 +3405,19 @@ def prune_old_hf_sft_checkpoints(
         files = list(api.list_repo_files(hf_repo, repo_type="model"))
         steps: List[Tuple[int, str]] = []
         for f in files:
-            m = re.search(r"nural_sft/step_(\d+)/", f)
+            m = re.search(r"^nural_sft/normal_checkpoint/step_(\d+)/", f)
             if m:
                 ep = int(m.group(1))
-                prefix = f"nural_sft/step_{ep:04d}"
+                prefix = f"nural_sft/normal_checkpoint/step_{ep}"
                 if (ep, prefix) not in steps:
                     steps.append((ep, prefix))
+            else:
+                m_legacy = re.search(r"^nural_sft/step_(\d+)/", f)
+                if m_legacy:
+                    ep = int(m_legacy.group(1))
+                    prefix = f"nural_sft/step_{ep:04d}"
+                    if (ep, prefix) not in steps:
+                        steps.append((ep, prefix))
         steps.sort(key=lambda x: x[0])
         to_delete = steps[:-keep_n] if len(steps) > keep_n else []
         for ep, prefix in to_delete:
@@ -3310,7 +3427,7 @@ def prune_old_hf_sft_checkpoints(
                     api.delete_file(ef, repo_id=hf_repo, repo_type="model", token=hf_token)
                 except Exception:
                     pass
-            print(f"[HF Prune] Deleted step {ep:04d} from {hf_repo}", flush=True)
+            print(f"[HF Prune] Deleted normal_checkpoint step {ep} from {hf_repo}", flush=True)
     except Exception as e:
         print(f"[HF Prune] Error: {e}", flush=True)
 

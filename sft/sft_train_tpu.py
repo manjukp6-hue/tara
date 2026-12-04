@@ -2804,19 +2804,19 @@ def verify_sft_checkpoint_strict(
                 s_path = os.path.join(checkpoint_dir, sf_name)
                 if not (os.path.isfile(s_path) and os.path.getsize(s_path) > 0):
                     return False, f"Missing or empty sharded safetensors file: {s_path}"
-                from safetensors.numpy import load_file
-                shard_t = load_file(s_path)
-                if not shard_t:
-                    return False, f"Empty tensor dictionary in shard {s_path}"
+                from safetensors import safe_open
+                with safe_open(s_path, framework="np") as f_sf:
+                    if not f_sf.keys():
+                        return False, f"Empty tensor dictionary in shard {s_path}"
             has_valid_weights = True
         except Exception as e:
             return False, f"Corrupted sharded safetensors index or shards in {checkpoint_dir}: {e}"
     elif os.path.isfile(sf_path) and os.path.getsize(sf_path) > 0:
         try:
-            from safetensors.numpy import load_file
-            st = load_file(sf_path)
-            if not st:
-                return False, f"Empty model weights dictionary in {sf_path}"
+            from safetensors import safe_open
+            with safe_open(sf_path, framework="np") as f_sf:
+                if not f_sf.keys():
+                    return False, f"Empty model weights dictionary in {sf_path}"
             has_valid_weights = True
         except Exception as e:
             return False, f"Corrupted model.safetensors deserialization failed: {e}"
@@ -2844,10 +2844,10 @@ def verify_sft_checkpoint_strict(
         opt_pt_path = os.path.join(checkpoint_dir, "optimizer_state.pt")
         if os.path.isfile(opt_path) and os.path.getsize(opt_path) > 0:
             try:
-                from safetensors.numpy import load_file
-                opt_flat = load_file(opt_path)
-                if not opt_flat:
-                    return False, f"Empty optimizer state in {opt_path}"
+                from safetensors import safe_open
+                with safe_open(opt_path, framework="np") as f_opt:
+                    if not f_opt.keys():
+                        return False, f"Empty optimizer state in {opt_path}"
             except Exception as e:
                 return False, f"Corrupted optimizer_state.safetensors: {e}"
         elif os.path.isfile(opt_pt_path) and os.path.getsize(opt_pt_path) > 0:
@@ -3003,40 +3003,36 @@ def resolve_highest_sft_checkpoint(
                     local_output_dir,
                     "best_milestone" if sel_is_best else f"step_{sel_step}",
                 )
-                staging_restore_dir = os.path.join(
-                    os.path.dirname(os.path.abspath(target_local_dir)) or ".",
-                    f".hf_restore_staging_{os.path.basename(target_local_dir)}_{os.getpid()}_{int(time.time())}",
-                )
-                os.makedirs(staging_restore_dir, exist_ok=True)
-                for root, _, walk_files in os.walk(src_dir):
-                    rel = os.path.relpath(root, src_dir)
-                    target_sub = os.path.join(staging_restore_dir, rel) if rel != "." else staging_restore_dir
-                    os.makedirs(target_sub, exist_ok=True)
-                    for wf in walk_files:
-                        if wf.endswith(".tmp") or wf.endswith(".temp") or wf.startswith("."):
-                            continue
-                        shutil.copy2(os.path.join(root, wf), os.path.join(target_sub, wf))
-
-                ok_st, reason_st = verify_sft_checkpoint_strict(staging_restore_dir, require_optimizer=require_optimizer, is_tpu=True)
+                print(f"[HF Restore] Verifying downloaded checkpoint in '{src_dir}'...", flush=True)
+                ok_st, reason_st = verify_sft_checkpoint_strict(src_dir, require_optimizer=require_optimizer, is_tpu=True)
                 if ok_st:
                     os.makedirs(target_local_dir, exist_ok=True)
-                    for item in os.listdir(staging_restore_dir):
-                        s_f = os.path.join(staging_restore_dir, item)
+                    for item in os.listdir(src_dir):
+                        if item.endswith(".tmp") or item.endswith(".temp") or item.startswith("."):
+                            continue
+                        s_f = os.path.join(src_dir, item)
                         d_f = os.path.join(target_local_dir, item)
-                        if os.path.isfile(s_f):
-                            shutil.copy2(s_f, d_f)
-                        elif os.path.isdir(s_f):
-                            if os.path.exists(d_f):
+                        if os.path.lexists(d_f):
+                            if os.path.isdir(d_f) and not os.path.islink(d_f):
                                 shutil.rmtree(d_f, ignore_errors=True)
+                            else:
+                                os.unlink(d_f)
+                        if os.path.isfile(s_f):
+                            if item.endswith(".safetensors"):
+                                try:
+                                    os.symlink(os.path.realpath(s_f), d_f)
+                                except OSError:
+                                    shutil.copy2(s_f, d_f)
+                            else:
+                                shutil.copy2(s_f, d_f)
+                        elif os.path.isdir(s_f):
                             shutil.copytree(s_f, d_f)
-                    shutil.rmtree(staging_restore_dir, ignore_errors=True)
                     s, l, bl = _extract_meta(target_local_dir)
                     if s > 0:
-                        print(f"[HF Restore] Checkpoint successfully verified and synchronized into '{target_local_dir}' (Step {s}).", flush=True)
+                        print(f"[HF Restore] Checkpoint successfully verified and linked into '{target_local_dir}' (Step {s}).", flush=True)
                         candidates.append((s, l, bl, target_local_dir))
                 else:
                     print(f"[HF Restore Error] Downloaded checkpoint failed verification ({reason_st}).", flush=True)
-                    shutil.rmtree(staging_restore_dir, ignore_errors=True)
         except Exception as e:
             print(f"[Resume HF] Skipped: {e}", flush=True)
 

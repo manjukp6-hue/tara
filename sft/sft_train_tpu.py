@@ -3007,7 +3007,7 @@ def resolve_highest_sft_checkpoint(
                 ok_st, reason_st = verify_sft_checkpoint_strict(src_dir, require_optimizer=require_optimizer, is_tpu=True)
                 if ok_st:
                     os.makedirs(target_local_dir, exist_ok=True)
-                    for item in os.listdir(src_dir):
+                    for item in sorted(os.listdir(src_dir)):
                         if item.endswith(".tmp") or item.endswith(".temp") or item.startswith("."):
                             continue
                         s_f = os.path.join(src_dir, item)
@@ -3018,18 +3018,14 @@ def resolve_highest_sft_checkpoint(
                             else:
                                 os.unlink(d_f)
                         if os.path.isfile(s_f):
-                            if item.endswith(".safetensors"):
-                                try:
-                                    os.symlink(os.path.realpath(s_f), d_f)
-                                except OSError:
-                                    shutil.copy2(s_f, d_f)
-                            else:
-                                shutil.copy2(s_f, d_f)
+                            size_mb = os.path.getsize(s_f) / (1024 ** 2)
+                            print(f"[HF Restore] Saving {item} ({size_mb:.1f} MB) -> {target_local_dir}", flush=True)
+                            shutil.copy2(s_f, d_f)
                         elif os.path.isdir(s_f):
                             shutil.copytree(s_f, d_f)
                     s, l, bl = _extract_meta(target_local_dir)
                     if s > 0:
-                        print(f"[HF Restore] Checkpoint successfully verified and linked into '{target_local_dir}' (Step {s}).", flush=True)
+                        print(f"[HF Restore] All resume files saved & verified in '{target_local_dir}' (Step {s}).", flush=True)
                         candidates.append((s, l, bl, target_local_dir))
                 else:
                     print(f"[HF Restore Error] Downloaded checkpoint failed verification ({reason_st}).", flush=True)

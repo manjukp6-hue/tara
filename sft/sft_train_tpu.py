@@ -3022,6 +3022,26 @@ def resolve_highest_sft_checkpoint(
                 if os.path.isdir(dot_cache):
                     shutil.rmtree(dot_cache, ignore_errors=True)
 
+                # Recover tokenizer.json from HF repo if omitted in this checkpoint folder
+                tok_target = os.path.join(target_local_dir, "tokenizer.json")
+                if not (os.path.isfile(tok_target) and os.path.getsize(tok_target) > 0):
+                    tok_candidates = sorted(
+                        [f for f in file_set if f.endswith("/tokenizer.json") or f == "tokenizer.json"],
+                        key=lambda p: (
+                            0 if p.startswith("nural_sft/") else (1 if "tpu" in p else 2),
+                            p,
+                        ),
+                    )
+                    for tok_repo_path in tok_candidates:
+                        try:
+                            dl_tok = hf_hub_download(repo_id=hf_repo, filename=tok_repo_path, token=hf_token)
+                            if os.path.isfile(dl_tok) and os.path.getsize(dl_tok) > 0:
+                                shutil.copy2(dl_tok, tok_target)
+                                print(f"[HF Restore] Recovered missing tokenizer.json from '{tok_repo_path}' -> '{tok_target}'", flush=True)
+                                break
+                        except Exception:
+                            pass
+
                 print(f"[HF Restore] Verifying checkpoint in '{target_local_dir}'...", flush=True)
                 ok_st, reason_st = verify_sft_checkpoint_strict(target_local_dir, require_optimizer=require_optimizer, is_tpu=True)
                 if ok_st:

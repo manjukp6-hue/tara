@@ -2464,9 +2464,18 @@ def save_sft_checkpoint(
         with open(os.path.join(tmp_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
 
-        # tokenizer.json
-        if tokenizer_path and os.path.exists(tokenizer_path):
-            shutil.copy2(tokenizer_path, os.path.join(tmp_dir, "tokenizer.json"))
+        # tokenizer.json (persist & fallback to output_dir root so step pruning never deletes it)
+        resolved_tok = tokenizer_path if (tokenizer_path and os.path.exists(tokenizer_path)) else None
+        if resolved_tok is None:
+            for tok_fb in (
+                os.path.join(output_dir, "tokenizer.json"),
+                os.path.join(os.path.dirname(os.path.abspath(output_dir)), "tokenizer.json"),
+            ):
+                if os.path.isfile(tok_fb) and os.path.getsize(tok_fb) > 0:
+                    resolved_tok = tok_fb
+                    break
+        if resolved_tok:
+            shutil.copy2(resolved_tok, os.path.join(tmp_dir, "tokenizer.json"))
 
         # sft_checkpoint_state.json  (same as GPU)
         meta = {
@@ -4412,6 +4421,11 @@ def train_sft_tpu(args):
     print(f"[Tokenizer] Loaded. Vocab: {tokenizer.vocab_size:,} | <|im_end|>={tokenizer.im_end_id}", flush=True)
 
     os.makedirs(args.output_dir, exist_ok=True)
+    # Persist tokenizer.json in args.output_dir root so prune_old_sft_checkpoints never deletes tok_path
+    canonical_tok_path = os.path.join(args.output_dir, "tokenizer.json")
+    if os.path.abspath(tok_path) != os.path.abspath(canonical_tok_path):
+        shutil.copy2(tok_path, canonical_tok_path)
+    tok_path = canonical_tok_path
     ledger_path = os.path.join(args.output_dir, "sft_shard_ledger.json")
     ledger = SftShardLedger(ledger_path)
     best_milestone_dir = os.path.join(args.output_dir, "best_milestone")

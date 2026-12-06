@@ -4732,6 +4732,9 @@ def train_sft_tpu(args):
                 params = _pull_cpu(params_rep) if (need_ckpt or need_eval) else None
                 opt_state = _pull_cpu(opt_state_rep) if need_ckpt else None
 
+                if need_ckpt:
+                    ledger.save()
+
                 # --- Best Milestone ---
                 if is_milestone:
                     best_loss = cur_loss
@@ -4767,8 +4770,6 @@ def train_sft_tpu(args):
                             hf_repo=args.hf_repo, hf_token=args.hf_token, gdrive_dir=gdrive_dir,
                         )
                         prune_old_sft_checkpoints(args.output_dir, keep_n=2)
-                        prune_old_hf_sft_checkpoints(args.hf_repo, args.hf_token, keep_n=2)
-                    ledger.save()
 
                 # Periodic SFT Model Promotion
                 if getattr(args, "promote_interval", 0) > 0 and step % args.promote_interval == 0:

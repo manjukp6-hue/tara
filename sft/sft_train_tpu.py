@@ -2969,88 +2969,89 @@ def resolve_highest_sft_checkpoint(
                 finite_bests = [c[2] for c in hf_candidates if math.isfinite(c[2])]
                 hf_global_best = min(finite_bests) if finite_bests else float("inf")
 
-                selected_hf = None
+                ordered_hf: List[Tuple[int, str, bool]] = []
                 for c_step, c_loss, c_best, c_prefix, c_is_best in hf_candidates:
                     if math.isfinite(c_loss) and math.isfinite(hf_global_best) and c_loss > 1.5 * hf_global_best:
                         print(f"[Resume HF Audit] Step {c_step} ({c_prefix}) rejected: loss {c_loss:.4f} > 1.5x best {hf_global_best:.4f}", flush=True)
                         continue
-                    selected_hf = (c_step, c_prefix, c_is_best)
-                    break
+                    ordered_hf.append((c_step, c_prefix, c_is_best))
 
-                if selected_hf is None:
-                    best_only = [c for c in hf_candidates if c[4]]
-                    if best_only:
-                        c0 = best_only[0]
-                        selected_hf = (c0[0], c0[3], True)
-                    else:
-                        c0 = hf_candidates[0]
-                        selected_hf = (c0[0], c0[3], c0[4])
+                # Append best_milestone fallbacks if not already included
+                seen_prefixes = {p for _, p, _ in ordered_hf}
+                for c_step, _, _, c_prefix, c_is_best in hf_candidates:
+                    if c_is_best and c_prefix not in seen_prefixes:
+                        ordered_hf.append((c_step, c_prefix, True))
+                        seen_prefixes.add(c_prefix)
+                if not ordered_hf:
+                    for c_step, _, _, c_prefix, c_is_best in hf_candidates:
+                        ordered_hf.append((c_step, c_prefix, c_is_best))
 
-                sel_step, sel_prefix, sel_is_best = selected_hf
-                target_local_dir = os.path.join(
-                    local_output_dir,
-                    "best_milestone" if sel_is_best else f"step_{sel_step}",
-                )
-                os.makedirs(target_local_dir, exist_ok=True)
-                print(f"[HF Restore] Downloading checkpoint directly to '{target_local_dir}' (no HF cache) from https://huggingface.co/{hf_repo} ({sel_prefix})...", flush=True)
-                snapshot_download(
-                    repo_id=hf_repo,
-                    repo_type="model",
-                    token=hf_token,
-                    allow_patterns=[f"{sel_prefix}/*"],
-                    local_dir=target_local_dir,
-                    max_workers=8,
-                )
-                nested_src = os.path.join(target_local_dir, sel_prefix)
-                if os.path.isdir(nested_src):
-                    for item in sorted(os.listdir(nested_src)):
-                        if item.endswith(".tmp") or item.endswith(".temp") or item.startswith("."):
-                            continue
-                        s_f = os.path.join(nested_src, item)
-                        d_f = os.path.join(target_local_dir, item)
-                        if os.path.lexists(d_f):
-                            if os.path.isdir(d_f) and not os.path.islink(d_f):
-                                shutil.rmtree(d_f, ignore_errors=True)
-                            else:
-                                os.unlink(d_f)
-                        shutil.move(s_f, d_f)
-                    top_nested = sel_prefix.split("/")[0]
-                    top_nested_path = os.path.join(target_local_dir, top_nested)
-                    if os.path.isdir(top_nested_path):
-                        shutil.rmtree(top_nested_path, ignore_errors=True)
-                dot_cache = os.path.join(target_local_dir, ".cache")
-                if os.path.isdir(dot_cache):
-                    shutil.rmtree(dot_cache, ignore_errors=True)
-
-                # Recover tokenizer.json from HF repo if omitted in this checkpoint folder
-                tok_target = os.path.join(target_local_dir, "tokenizer.json")
-                if not (os.path.isfile(tok_target) and os.path.getsize(tok_target) > 0):
-                    tok_candidates = sorted(
-                        [f for f in file_set if f.endswith("/tokenizer.json") or f == "tokenizer.json"],
-                        key=lambda p: (
-                            0 if p.startswith("nural_sft/") else (1 if "tpu" in p else 2),
-                            p,
-                        ),
+                for sel_step, sel_prefix, sel_is_best in ordered_hf:
+                    target_local_dir = os.path.join(
+                        local_output_dir,
+                        "best_milestone" if sel_is_best else f"step_{sel_step}",
                     )
-                    for tok_repo_path in tok_candidates:
-                        try:
-                            dl_tok = hf_hub_download(repo_id=hf_repo, filename=tok_repo_path, token=hf_token)
-                            if os.path.isfile(dl_tok) and os.path.getsize(dl_tok) > 0:
-                                shutil.copy2(dl_tok, tok_target)
-                                print(f"[HF Restore] Recovered missing tokenizer.json from '{tok_repo_path}' -> '{tok_target}'", flush=True)
-                                break
-                        except Exception:
-                            pass
+                    os.makedirs(target_local_dir, exist_ok=True)
+                    print(f"[HF Restore] Downloading checkpoint directly to '{target_local_dir}' (no HF cache) from https://huggingface.co/{hf_repo} ({sel_prefix})...", flush=True)
+                    snapshot_download(
+                        repo_id=hf_repo,
+                        repo_type="model",
+                        token=hf_token,
+                        allow_patterns=[f"{sel_prefix}/*"],
+                        local_dir=target_local_dir,
+                        max_workers=8,
+                    )
+                    nested_src = os.path.join(target_local_dir, sel_prefix)
+                    if os.path.isdir(nested_src):
+                        for item in sorted(os.listdir(nested_src)):
+                            if item.endswith(".tmp") or item.endswith(".temp") or item.startswith("."):
+                                continue
+                            s_f = os.path.join(nested_src, item)
+                            d_f = os.path.join(target_local_dir, item)
+                            if os.path.lexists(d_f):
+                                if os.path.isdir(d_f) and not os.path.islink(d_f):
+                                    shutil.rmtree(d_f, ignore_errors=True)
+                                else:
+                                    os.unlink(d_f)
+                            shutil.move(s_f, d_f)
+                        top_nested = sel_prefix.split("/")[0]
+                        top_nested_path = os.path.join(target_local_dir, top_nested)
+                        if os.path.isdir(top_nested_path):
+                            shutil.rmtree(top_nested_path, ignore_errors=True)
+                    dot_cache = os.path.join(target_local_dir, ".cache")
+                    if os.path.isdir(dot_cache):
+                        shutil.rmtree(dot_cache, ignore_errors=True)
 
-                print(f"[HF Restore] Verifying checkpoint in '{target_local_dir}'...", flush=True)
-                ok_st, reason_st = verify_sft_checkpoint_strict(target_local_dir, require_optimizer=require_optimizer, is_tpu=True)
-                if ok_st:
-                    s, l, bl = _extract_meta(target_local_dir)
-                    if s > 0:
-                        print(f"[HF Restore] All resume files saved & verified in '{target_local_dir}' (Step {s}).", flush=True)
-                        candidates.append((s, l, bl, target_local_dir))
-                else:
-                    print(f"[HF Restore Error] Downloaded checkpoint failed verification ({reason_st}).", flush=True)
+                    # Recover tokenizer.json from HF repo if omitted in this checkpoint folder
+                    tok_target = os.path.join(target_local_dir, "tokenizer.json")
+                    if not (os.path.isfile(tok_target) and os.path.getsize(tok_target) > 0):
+                        tok_candidates = sorted(
+                            [f for f in file_set if f.endswith("/tokenizer.json") or f == "tokenizer.json"],
+                            key=lambda p: (
+                                0 if p.startswith("nural_sft/") else (1 if "tpu" in p else 2),
+                                p,
+                            ),
+                        )
+                        for tok_repo_path in tok_candidates:
+                            try:
+                                dl_tok = hf_hub_download(repo_id=hf_repo, filename=tok_repo_path, token=hf_token)
+                                if os.path.isfile(dl_tok) and os.path.getsize(dl_tok) > 0:
+                                    shutil.copy2(dl_tok, tok_target)
+                                    print(f"[HF Restore] Recovered missing tokenizer.json from '{tok_repo_path}' -> '{tok_target}'", flush=True)
+                                    break
+                            except Exception:
+                                pass
+
+                    print(f"[HF Restore] Verifying checkpoint in '{target_local_dir}'...", flush=True)
+                    ok_st, reason_st = verify_sft_checkpoint_strict(target_local_dir, require_optimizer=require_optimizer, is_tpu=True)
+                    if ok_st:
+                        s, l, bl = _extract_meta(target_local_dir)
+                        if s > 0:
+                            print(f"[HF Restore] All resume files saved & verified in '{target_local_dir}' (Step {s}).", flush=True)
+                            candidates.append((s, l, bl, target_local_dir))
+                            break
+                    print(f"[HF Restore Error] '{sel_prefix}' failed verification ({reason_st}); checking next HF folder...", flush=True)
+                    shutil.rmtree(target_local_dir, ignore_errors=True)
         except Exception as e:
             print(f"[Resume HF] Skipped: {e}", flush=True)
 

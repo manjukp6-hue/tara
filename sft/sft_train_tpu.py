@@ -3334,20 +3334,11 @@ class BackgroundUploadWorker:
             # --- HF upload ---
             if hf_repo and hf_token:
                 try:
-                    from huggingface_hub import HfApi
-                    api = HfApi(token=hf_token)
                     prefix = _sft_hf_prefix(step, is_best)
                     t0 = time.time()
-                    api.upload_folder(
-                        folder_path=source_dir,
-                        repo_id=hf_repo,
-                        repo_type="model",
-                        path_in_repo=prefix,
-                        token=hf_token,
-                    )
-                    if not is_best:
-                        prune_old_hf_sft_checkpoints(hf_repo, hf_token, keep_n=2)
-                    print(f"[Upload Worker] HF done: {hf_repo}:{prefix} ({time.time()-t0:.1f}s)", flush=True)
+                    ok_up = _verified_hf_upload_folder(source_dir, hf_repo, hf_token, prefix, is_best=is_best)
+                    if ok_up:
+                        print(f"[Upload Worker] HF verified & done: {hf_repo}:{prefix} ({time.time()-t0:.1f}s)", flush=True)
                 except Exception as e:
                     print(f"[Upload Worker] HF failed for step {step}: {e}", flush=True)
 
@@ -3392,6 +3383,43 @@ def _sft_hf_prefix(step: int, is_best: bool = False) -> str:
     return f"nural_sft/{subfolder}/step_{step}"
 
 
+def _verified_hf_upload_folder(
+    source_dir: str,
+    hf_repo: str,
+    hf_token: str,
+    prefix: str,
+    is_best: bool = False,
+) -> bool:
+    """Strictly verifies local checkpoint completeness before upload and confirms all files landed on HF."""
+    ok_local, reason_local = verify_sft_checkpoint_strict(source_dir, require_optimizer=True, is_tpu=True)
+    if not ok_local:
+        print(f"[HF Upload ERROR] Aborted upload for {prefix}: incomplete local checkpoint ({reason_local})", flush=True)
+        return False
+
+    from huggingface_hub import HfApi
+    api = HfApi(token=hf_token)
+    local_files = sorted(
+        f for f in os.listdir(source_dir)
+        if os.path.isfile(os.path.join(source_dir, f)) and not f.startswith(".") and not f.endswith((".tmp", ".temp"))
+    )
+    api.upload_folder(
+        folder_path=source_dir,
+        repo_id=hf_repo,
+        repo_type="model",
+        path_in_repo=prefix,
+        token=hf_token,
+    )
+    remote_files = set(api.list_repo_files(hf_repo, repo_type="model"))
+    missing = [f for f in local_files if f"{prefix}/{f}" not in remote_files]
+    if missing:
+        print(f"[HF Upload ERROR] Upload verification failed for {hf_repo}:{prefix}; missing on HF: {missing}", flush=True)
+        return False
+
+    if not is_best:
+        prune_old_hf_sft_checkpoints(hf_repo, hf_token, keep_n=2)
+    return True
+
+
 def upload_sft_to_hf(
     source_dir: str,
     hf_repo: Optional[str],
@@ -3402,20 +3430,10 @@ def upload_sft_to_hf(
     if not hf_repo or not hf_token:
         return
     try:
-        from huggingface_hub import HfApi
-        api = HfApi(token=hf_token)
         prefix = _sft_hf_prefix(step, is_best)
         print(f"[HF Upload] {hf_repo}:{prefix} ...", flush=True)
-        api.upload_folder(
-            folder_path=source_dir,
-            repo_id=hf_repo,
-            repo_type="model",
-            path_in_repo=prefix,
-            token=hf_token,
-        )
-        if not is_best:
-            prune_old_hf_sft_checkpoints(hf_repo, hf_token, keep_n=2)
-        print(f"[HF Upload] Done.", flush=True)
+        if _verified_hf_upload_folder(source_dir, hf_repo, hf_token, prefix, is_best=is_best):
+            print(f"[HF Upload] Verified & Done.", flush=True)
     except Exception as e:
         print(f"[HF Upload] Failed: {e}", flush=True)
 

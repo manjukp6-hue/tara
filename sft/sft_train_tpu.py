@@ -4162,7 +4162,7 @@ def run_sft_benchmark(
     step: int,
     output_dir: Optional[str] = None,
     external_file: Optional[str] = None,
-    max_gen_tokens: int = 48,
+    max_gen_tokens: int = 128,
     no_repeat_ngram: int = 3,
     rep_penalty: float = 1.15,
 ):
@@ -4446,15 +4446,15 @@ def train_sft_tpu(args):
 
     restored_opt = None
     if resume_path and ep > 0:
-        # Build exact stacked/untied bfloat16 optimizer shape template with zero TPU HBM allocation
+        # Build exact stacked/untied float32-param optimizer shape template with zero TPU HBM allocation
         _stacked_tpl = _stack_layers_for_scan(dict(params), config["num_hidden_layers"])
         _stacked_tpl.pop("lm_head.weight", None)
-        _stacked_bf16_tpl = jax.tree_util.tree_map(
-            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.bfloat16) if hasattr(x, "shape") else x,
+        _stacked_f32_tpl = jax.tree_util.tree_map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.float32) if hasattr(x, "shape") else x,
             _stacked_tpl,
         )
-        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_bf16_tpl)
-        del _stacked_tpl, _stacked_bf16_tpl
+        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_f32_tpl)
+        del _stacked_tpl, _stacked_f32_tpl
         params, start_step, best_loss, restored_opt = load_sft_params(
             resume_path, params, opt_state_template=_opt_state_tmp
         )
@@ -4520,7 +4520,7 @@ def train_sft_tpu(args):
         mesh = jax.sharding.Mesh(np.array(devices), ("devices",))
         sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("devices"))
         def _rep(x):
-            x_arr = jnp.asarray(x, dtype=jnp.bfloat16) if hasattr(x, "dtype") and np.issubdtype(np.asarray(x).dtype, np.floating) else jnp.asarray(x)
+            x_arr = jnp.asarray(x, dtype=jnp.float32) if hasattr(x, "dtype") and np.issubdtype(np.asarray(x).dtype, np.floating) else jnp.asarray(x)
             per_dev = [jax.device_put(x_arr[None, ...], d) for d in devices]
             return jax.make_array_from_single_device_arrays((len(devices),) + x_arr.shape, sharding, per_dev)
         return jax.tree_util.tree_map(_rep, tree)

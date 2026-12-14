@@ -4446,15 +4446,15 @@ def train_sft_tpu(args):
 
     restored_opt = None
     if resume_path and ep > 0:
-        # Build exact stacked/untied bfloat16 optimizer shape template (params stay float32, opt_state stays bfloat16 for 16GB TPU HBM)
+        # Build exact stacked/untied float32-param optimizer shape template with zero TPU HBM allocation
         _stacked_tpl = _stack_layers_for_scan(dict(params), config["num_hidden_layers"])
         _stacked_tpl.pop("lm_head.weight", None)
-        _stacked_bf16_tpl = jax.tree_util.tree_map(
-            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.bfloat16) if hasattr(x, "shape") else x,
+        _stacked_f32_tpl = jax.tree_util.tree_map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.float32) if hasattr(x, "shape") else x,
             _stacked_tpl,
         )
-        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_bf16_tpl)
-        del _stacked_tpl, _stacked_bf16_tpl
+        _opt_state_tmp = jax.eval_shape(optimizer.init, _stacked_f32_tpl)
+        del _stacked_tpl, _stacked_f32_tpl
         params, start_step, best_loss, restored_opt = load_sft_params(
             resume_path, params, opt_state_template=_opt_state_tmp
         )
@@ -4542,10 +4542,8 @@ def train_sft_tpu(args):
         del restored_opt, _opt_state_tmp
         print("[Optimizer] Warm resumed from saved state (TPU->TPU, exact leaf dtypes).", flush=True)
     else:
-        opt_state_rep = jax.pmap(
-            lambda p: optimizer.init(jax.tree_util.tree_map(lambda x: x.astype(jnp.bfloat16), p))
-        )(params_rep)
-        print("[Optimizer] Cold-started directly across TPU devices (bfloat16 opt_state, float32 master weights).", flush=True)
+        opt_state_rep = jax.pmap(optimizer.init)(params_rep)
+        print("[Optimizer] Cold-started directly across TPU devices (bfloat16 HBM-safe).", flush=True)
 
     def _loss_fn(p, batch):
         input_ids = batch["input_ids"]
@@ -4556,12 +4554,11 @@ def train_sft_tpu(args):
 
     def make_train_step(opt, loss_fn):
         def step(params, opt_state, batch):
-            params_bf16 = jax.tree_util.tree_map(lambda x: x.astype(jnp.bfloat16), params)
-            loss, grads = jax.value_and_grad(loss_fn)(params_bf16, batch)
+            loss, grads = jax.value_and_grad(loss_fn)(params, batch)
             grads = jax.lax.pmean(grads, axis_name="devices")
             loss = jax.lax.pmean(loss, axis_name="devices")
-            updates, new_opt_state = opt.update(grads, opt_state, params_bf16)
-            new_params = jax.tree_util.tree_map(lambda p, u: p + u.astype(p.dtype), params, updates)
+            updates, new_opt_state = opt.update(grads, opt_state, params)
+            new_params = optax.apply_updates(params, updates)
             # Retie lm_head after update
             if "lm_head.weight" in new_params:
                 new_params = dict(new_params)
